@@ -1,0 +1,2 @@
+# gh_mahjong_server_rust
+gh_mahjong_server_rust
