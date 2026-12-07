@@ -1,0 +1,250 @@
+//! 连接首包认证、心跳、慢客户端清理与命令分派。
+use super::{peer::Peer, server::Server};
+use crate::{proto::*, room::actor::Command};
+use axum::extract::ws::{Message as Ws, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use prost::Message;
+use std::time::{Duration, Instant};
+use tokio::time::timeout;
+
+struct ChatLimit {
+    last: Instant,
+    tokens: f64,
+}
+impl ChatLimit {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: now,
+            tokens: 4.0,
+        }
+    }
+    fn allow(&mut self, now: Instant) -> bool {
+        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * 2.0).min(4.0);
+        self.last = now;
+        if self.tokens < 1.0 {
+            false
+        } else {
+            self.tokens -= 1.0;
+            true
+        }
+    }
+}
+fn empty(seq: u32, cmd: Cmd, code: Code) -> Envelope {
+    Envelope {
+        seq,
+        cmd: cmd.into(),
+        code: code.into(),
+        body: Vec::new(),
+    }
+}
+async fn notify(s: &Server, uid: i64) {
+    if let Ok(sync) = s.store.friends(uid).await {
+        for f in sync.friends {
+            if s.lobby.peer(f.uid).await.is_some() {
+                let _ = push_friends(s, f.uid).await;
+            }
+        }
+    }
+}
+async fn push_friends(s: &Server, uid: i64) -> Result<(), Code> {
+    let sync = s.store.friends(uid).await.map_err(|_| Code::BadState)?;
+    s.lobby.push_friends(uid, sync).await;
+    Ok(())
+}
+
+pub(super) async fn run(mut socket: WebSocket, s: Server) {
+    let auth = timeout(Duration::from_secs(8), socket.recv()).await;
+    let env = match auth {
+        Ok(Some(Ok(Ws::Binary(bin)))) => Envelope::decode(bin).ok(),
+        _ => None,
+    };
+    let seq = env.as_ref().map_or(0, |e| e.seq);
+    let token = env
+        .filter(|e| e.cmd == Cmd::C2sAuth as i32)
+        .and_then(|e| e.decode_body::<C2sAuth>().ok());
+    let identity = if let Some(auth) = token {
+        s.store.resolve(&auth.token).await.ok()
+    } else {
+        None
+    };
+    let Some((uid, name)) = identity else {
+        let _ = timeout(
+            Duration::from_secs(2),
+            socket.send(Ws::Binary(
+                empty(seq, Cmd::S2cAuth, Code::AuthFail)
+                    .encode_to_vec()
+                    .into(),
+            )),
+        )
+        .await;
+        return;
+    };
+    let (peer, mut outgoing, mut closed) = Peer::new(uid, name);
+    let (mut sink, mut stream) = socket.split();
+    let mut writer_closed = closed.clone();
+    let writer_peer = peer.clone();
+    let writer = tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
+        loop {
+            let message = tokio::select! {biased;
+                _=writer_closed.changed()=>break,
+                env=outgoing.recv()=>match env{Some(e)=>Ws::Binary(e.encode_to_vec().into()),None=>break},
+                _=heartbeat.tick()=>Ws::Ping(Default::default())
+            };
+            if !matches!(
+                timeout(Duration::from_secs(5), sink.send(message)).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+        writer_peer.close();
+    });
+    s.lobby.connect(peer.clone(), seq).await;
+    tracing::debug!(user_id = uid, "session authenticated");
+    notify(&s, uid).await;
+    let mut limit = ChatLimit::new(Instant::now());
+    loop {
+        let next = tokio::select! {biased;
+            _=closed.changed()=>break,
+            m=timeout(Duration::from_secs(120),stream.next())=>m,
+        };
+        let Ok(Some(Ok(message))) = next else {
+            break;
+        };
+        let data = match message {
+            Ws::Binary(data) => data,
+            Ws::Close(_) => break,
+            _ => continue,
+        };
+        let Ok(env) = Envelope::decode(data) else {
+            continue;
+        };
+        if !s.lobby.active(&peer).await {
+            break;
+        }
+        let seq = env.seq;
+        if let Err(code) = dispatch(&s, &peer, &env, &mut limit).await {
+            peer.send(empty(seq, Cmd::S2cError, code));
+        }
+    }
+    peer.close();
+    if s.lobby.disconnect(&peer).await {
+        tracing::debug!(user_id = uid, "session disconnected");
+        notify(&s, uid).await;
+    }
+    let _ = writer.await;
+}
+fn body<M: Message + Default>(env: &Envelope) -> Result<M, Code> {
+    env.decode_body().map_err(|_| Code::BadAction)
+}
+async fn dispatch(s: &Server, p: &Peer, e: &Envelope, limit: &mut ChatLimit) -> Result<(), Code> {
+    let cmd = Cmd::try_from(e.cmd).map_err(|_| Code::BadAction)?;
+    let room_cmd = match cmd {
+        Cmd::C2sChat => {
+            let m: C2sChat = body(e)?;
+            if m.text.is_empty() || m.text.len() > 64 {
+                return Err(Code::BadAction);
+            }
+            if !limit.allow(Instant::now()) {
+                p.send(empty(e.seq, Cmd::S2cChat, Code::RateLimited));
+                return Ok(());
+            }
+            s.lobby
+                .broadcast(Envelope::with_body(
+                    0,
+                    Cmd::S2cChat,
+                    Code::Ok,
+                    &S2cChat {
+                        uid: p.uid(),
+                        text: m.text,
+                    },
+                ))
+                .await;
+            return Ok(());
+        }
+        Cmd::C2sFriendList => return push_friends(s, p.uid()).await,
+        Cmd::C2sFriendAsk | Cmd::C2sFriendResp => {
+            let (id, decision) = if cmd == Cmd::C2sFriendAsk {
+                (body::<C2sFriendAsk>(e)?.peer, None)
+            } else {
+                let msg: C2sFriendResp = body(e)?;
+                (msg.peer, Some(msg.accept))
+            };
+            s.store
+                .friend_request(p.uid(), id, decision)
+                .await
+                .map_err(|_| Code::BadAction)?;
+            push_friends(s, p.uid()).await?;
+            return push_friends(s, id).await;
+        }
+        Cmd::C2sRoomCreate => return s.lobby.create(p, body(e)?).await,
+        Cmd::C2sRoomJoin => {
+            return s
+                .lobby
+                .join(p, body::<C2sRoomJoin>(e)?.room_id.trim())
+                .await;
+        }
+        Cmd::C2sMatchJoin => {
+            body::<C2sMatchJoin>(e)?;
+            return s.lobby.matchmaking(p, true, e.seq).await;
+        }
+        Cmd::C2sMatchCancel => {
+            body::<C2sMatchCancel>(e)?;
+            return s.lobby.matchmaking(p, false, e.seq).await;
+        }
+        Cmd::C2sRoomSit => Command::Sit(body::<C2sRoomSit>(e)?.seat),
+        Cmd::C2sRoomReady => Command::Ready(body::<C2sRoomReady>(e)?.ready),
+        Cmd::C2sRoomKick => Command::Kick(body::<C2sRoomKick>(e)?.uid),
+        Cmd::C2sRoomLeave => {
+            body::<C2sRoomLeave>(e)?;
+            Command::Leave
+        }
+        Cmd::C2sRoomStart => {
+            body::<C2sRoomStart>(e)?;
+            Command::Start
+        }
+        Cmd::C2sAction => Command::Action(body(e)?),
+        Cmd::C2sGameSync => {
+            body::<C2sGameSync>(e)?;
+            Command::Snapshot(e.seq)
+        }
+        Cmd::C2sRoomInvite => {
+            let id = body::<C2sRoomInvite>(e)?.uid;
+            if !s
+                .store
+                .are_friends(p.uid(), id)
+                .await
+                .map_err(|_| Code::BadState)?
+            {
+                return Err(Code::PermDenied);
+            }
+            if let Some(target) = s.lobby.peer(id).await {
+                Command::Invite(target)
+            } else {
+                return Ok(());
+            }
+        }
+        _ => return Err(Code::BadAction),
+    };
+    s.lobby.route(p, room_cmd).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rate_limit_refills_twice_per_second_and_caps_bursts() {
+        let t = Instant::now();
+        let mut limit = ChatLimit::new(t);
+        for _ in 0..4 {
+            assert!(limit.allow(t));
+        }
+        assert!(!limit.allow(t));
+        assert!(!limit.allow(t + Duration::from_millis(499)));
+        assert!(limit.allow(t + Duration::from_millis(500)));
+    }
+}

@@ -1,0 +1,219 @@
+use super::*;
+use rand::{SeedableRng, rngs::StdRng};
+
+fn tile(id: u8) -> Tile {
+    Tile::from_id(id).unwrap()
+}
+fn deal() -> (Game, Vec<SeatFrame>, Instant) {
+    let now = Instant::now();
+    let wall = Game::shuffled_wall(&mut StdRng::seed_from_u64(390));
+    let (game, frames) =
+        Game::deal(wall, now, Duration::from_secs(10), Duration::from_secs(20)).unwrap();
+    (game, frames, now)
+}
+#[test]
+fn deal_hides_other_hands_and_rejects_duplicate_or_old_actions() {
+    let (mut game, frames, now) = deal();
+    for (seat, frame) in frames.iter().take(4).enumerate() {
+        let env = &frame.envelope;
+        assert_eq!(env.cmd, Cmd::S2cDeal as i32);
+        let hand = env.decode_body::<S2cDeal>().unwrap();
+        assert_eq!(hand.seat, seat as u32);
+        assert_eq!(hand.hand.len(), if seat == 0 { 14 } else { 13 });
+        let snap = game.snapshot(seat, now).unwrap();
+        assert_eq!(snap.hand, hand.hand);
+        assert!(snap.seats.iter().all(|s| s.hand_count >= 13));
+    }
+    let disc = game.action(ActDiscard, game.drawn, None);
+    assert!(game.apply(1, disc, now).is_err());
+    game.apply(0, disc, now).unwrap();
+    assert!(game.apply(0, disc, now).is_err());
+    let pass = game.action(ActPass, None, None);
+    game.apply(1, pass, now).unwrap();
+    assert!(game.apply(1, pass, now).is_err());
+    game.apply(2, pass, now).unwrap();
+    let draws = game.apply(3, pass, now).unwrap();
+    for f in draws {
+        let e = f.envelope.decode_body::<S2cGameEvent>().unwrap();
+        if e.r#type == ActDraw as i32 {
+            assert_eq!(e.tile != 0, f.seat == 1);
+        }
+    }
+}
+#[test]
+fn single_wait_uses_thirteen_plus_external_discard_and_fourteen_on_self_draw() {
+    let (mut game, _, now) = deal();
+    let standing = [1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 5, 6, 28].map(tile);
+    game.players[1] = Player {
+        hand: standing.to_vec(),
+        ..Default::default()
+    };
+    game.players[0].discards = vec![tile(28)];
+    game.window(Phase::Response, 0, Some(tile(28)), now);
+    let ron = game.count_fan(1).unwrap();
+    assert!(ron.can_win());
+    assert_eq!(game.players[1].hand.len(), 13);
+    game.players[1].hand.push(tile(28));
+    game.drawn = Some(tile(28));
+    game.window(Phase::SelfAct, 1, None, now);
+    assert!(game.count_fan(1).unwrap().can_win());
+}
+#[test]
+fn snapshot_masks_concealed_kongs_and_illegal_sync_seat() {
+    let (mut g, _, t) = deal();
+    g.players[2].melds.push(Meld {
+        kind: ActGangAn,
+        tile: tile(2),
+        offer: 0,
+    });
+    assert!(g.snapshot(1, t).unwrap().seats[2].melds[0].tiles.is_empty());
+    assert_eq!(
+        g.snapshot(2, t).unwrap().seats[2].melds[0].tiles,
+        vec![0x12; 4]
+    );
+    assert!(g.snapshot(4, t).is_err());
+}
+#[test]
+fn hosted_table_finishes_with_balanced_scores_and_private_draws() {
+    let (mut g, _, t) = deal();
+    assert!(
+        g.tick([false; 4], t + Duration::from_secs(29))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !g.tick([false; 4], t + Duration::from_secs(30))
+            .unwrap()
+            .is_empty()
+    );
+    for _ in 0..300 {
+        if g.settlement.is_some() {
+            break;
+        }
+        g.tick([true; 4], t + Duration::from_secs(31)).unwrap();
+    }
+    let result = g.settlement.unwrap();
+    assert_eq!(result.hu_kind, 0);
+    assert_eq!(result.scores, [0; 4]);
+    assert_eq!(result.hands.iter().filter(|&&v| v == 255).count(), 4);
+}
+#[test]
+fn invalid_wall_is_rejected_before_dealing() {
+    assert!(
+        Game::deal(
+            vec![tile(1); 144],
+            Instant::now(),
+            Duration::ZERO,
+            Duration::ZERO
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn robbing_added_kong_resolves_nearest_hu_before_the_replacement_draw() {
+    let (mut g, _, now) = deal();
+    let win = tile(28);
+    g.players[0].melds = vec![Meld {
+        kind: ActPeng,
+        tile: win,
+        offer: 1,
+    }];
+    g.players[0].hand = [1, 2, 3, 4, 5, 6, 7, 8, 9, 28, 29].map(tile).to_vec();
+    g.drawn = Some(tile(29));
+    for seat in [1, 3] {
+        g.players[seat] = Player {
+            hand: [1, 9, 10, 18, 19, 27, 29, 30, 31, 32, 33, 34, 34]
+                .map(tile)
+                .to_vec(),
+            ..Default::default()
+        };
+    }
+    let initial = g.wall.len();
+    let kong = g.action(ActGangJia, Some(win), None);
+    g.apply(0, kong, now).unwrap();
+    assert_eq!(g.phase(), Phase::RobKong as u32);
+    let hu = g.action(ActHu, None, None);
+    let pass = g.action(ActPass, None, None);
+    g.apply(3, hu, now).unwrap();
+    g.apply(2, pass, now).unwrap();
+    g.apply(1, hu, now).unwrap();
+    let result = g.settlement.unwrap();
+    assert_eq!((result.hu_kind, result.winner, result.discarder), (3, 1, 0));
+    assert_eq!(result.scores.iter().sum::<i32>(), 0);
+    assert_eq!(g.wall.len(), initial);
+    assert_eq!(g.players[0].melds[0].kind, ActPeng);
+}
+
+#[test]
+fn wrong_hu_is_settled_once_and_the_last_flower_ends_the_game() {
+    let (mut g, _, now) = deal();
+    g.players[0] = Player {
+        hand: [1, 2, 4, 5, 7, 8, 10, 12, 15, 19, 22, 25, 28, 31]
+            .map(tile)
+            .to_vec(),
+        ..Default::default()
+    };
+    g.drawn = Some(tile(31));
+    let hu = g.action(ActHu, None, None);
+    g.apply(0, hu, now).unwrap();
+    assert_eq!(g.settlement.as_ref().unwrap().scores, [-30, 10, 10, 10]);
+    assert!(g.apply(0, hu, now).is_err());
+    let (mut g, _, now) = deal();
+    g.wall = [tile(35)].into();
+    let mut events = Vec::new();
+    g.draw(1, false, now, &mut events);
+    assert_eq!(g.settlement.unwrap().hu_kind, 0);
+    assert!(
+        events
+            .iter()
+            .all(|f| f.envelope.cmd == Cmd::S2cSettle as i32)
+    );
+}
+
+#[test]
+fn fourth_tile_counts_only_copies_visible_before_the_discard() {
+    let (mut game, _, now) = deal();
+    let win = tile(5);
+    game.players = Default::default();
+    game.players[1].hand = [1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 6, 28, 28].map(tile).to_vec();
+    game.players[2].discards = vec![win; 2];
+    game.players[0].discards.push(win);
+    game.window(Phase::Response, 0, Some(win), now);
+    let third = game.count_fan(1).unwrap();
+    assert!(third.can_win());
+    assert!(!third.fans.iter().any(|f| f.id == 58));
+    game.players[2].discards.push(win);
+    let fourth = game.count_fan(1).unwrap();
+    assert!(fourth.fans.iter().any(|f| f.id == 58 && f.score == 4));
+    assert_eq!(fourth.total, third.total + 4);
+}
+
+#[test]
+fn another_seats_opening_flower_preserves_bankers_draw_and_hosted_discard() {
+    for banker_draws_flower in [false, true] {
+        let mut wall = Game::shuffled_wall(&mut StdRng::seed_from_u64(1));
+        wall.sort_unstable();
+        wall.swap(1, 136); // 第一轮南家收花牌。
+        wall.swap(143, 64);
+        wall.swap(142, 69);
+        if banker_draws_flower {
+            wall.swap(52, 137);
+        }
+        let expected = if banker_draws_flower {
+            wall[143]
+        } else {
+            wall[52]
+        };
+        let now = Instant::now();
+        let (mut game, _) = Game::deal(wall, now, Duration::from_secs(10), Duration::ZERO).unwrap();
+        assert_eq!(game.players[1].flowers.len(), 1);
+        assert_eq!(
+            game.snapshot(0, now).unwrap().drawn_tile,
+            u32::from(expected.wire())
+        );
+        assert_eq!(game.snapshot(1, now).unwrap().drawn_tile, 0);
+        game.tick([true, false, false, false], now).unwrap();
+        assert_eq!(game.players[0].discards, [expected]);
+    }
+}

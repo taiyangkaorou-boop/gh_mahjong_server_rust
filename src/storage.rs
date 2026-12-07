@@ -1,0 +1,305 @@
+//! PostgreSQL 账号、好友、战绩与玩家视角回放。
+use crate::proto::{FriendItem, S2cFriendSync};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::sync::Semaphore;
+
+/// 存储、认证及好友操作的错误分类。
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("invalid username or password")]
+    Invalid,
+    #[error("exists")]
+    Duplicate,
+    #[error("auth failed")]
+    Auth,
+    #[error("invalid friend request")]
+    InvalidRequest,
+    #[error("database unavailable")]
+    Database(#[from] sqlx::Error),
+    #[error("password worker failed")]
+    Worker,
+}
+
+/// 共享 PostgreSQL 连接池和有界密码计算并发额度。
+#[derive(Clone)]
+pub struct Store {
+    pool: PgPool,
+    password_slots: Arc<Semaphore>,
+}
+/// 一条可直接交给原客户端解码的 Protobuf 消息，时间相对开局。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayFrame {
+    pub at_ms: u64,
+    pub envelope: Vec<u8>,
+}
+/// 完整单局由一个事务入库；match_id 使后台重试幂等。
+pub struct MatchRecord {
+    pub id: String,
+    pub room: String,
+    pub players: [i64; 4],
+    pub scores: [i32; 4],
+    pub hu_kind: i32,
+    pub fan: i32,
+    pub frames: [Vec<ReplayFrame>; 4],
+}
+/// 某一座位可见的历史战绩摘要。
+#[derive(Serialize)]
+pub struct MatchSummary {
+    pub match_id: String,
+    pub room_id: String,
+    pub hu_kind: i32,
+    pub fan: i32,
+    pub seat: i16,
+    pub score: i32,
+}
+
+fn token_hash(token: &str) -> Vec<u8> {
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+fn valid_credentials(name: &str, pass: &str) -> bool {
+    (3..=16).contains(&name.len())
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && (4..=64).contains(&pass.len())
+}
+impl Store {
+    /// 连接新库并在事务内初始化表。已有数据在重启时保留。
+    pub async fn open(url: &str) -> Result<Self, sqlx::Error> {
+        let pool = PgPoolOptions::new()
+            .max_connections(24)
+            .connect(url)
+            .await?;
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(294012248)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(include_str!("storage/schema.sql"))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Self {
+            pool,
+            password_slots: Arc::new(Semaphore::new(8)),
+        })
+    }
+    async fn password_work<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let permit = self
+            .password_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::Worker)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|_| StoreError::Worker)
+    }
+    /// 校验凭据并写入 bcrypt 密码哈希，返回新账号 UID。
+    pub async fn register(&self, name: String, pass: String) -> Result<i64, StoreError> {
+        if !valid_credentials(&name, &pass) {
+            return Err(StoreError::Invalid);
+        }
+        let hash = self
+            .password_work(move || bcrypt::hash(pass, 10))
+            .await?
+            .map_err(|_| StoreError::Worker)?;
+        sqlx::query_scalar("INSERT INTO accounts(name,pass_hash) VALUES($1,$2) ON CONFLICT(name) DO NOTHING RETURNING uid")
+            .bind(name).bind(hash).fetch_optional(&self.pool).await?.ok_or(StoreError::Duplicate)
+    }
+    /// 验证密码并原子替换该账号上次登录的令牌。
+    pub async fn login(&self, name: String, pass: String) -> Result<(i64, String), StoreError> {
+        if !valid_credentials(&name, &pass) {
+            return Err(StoreError::Auth);
+        }
+        let (uid, hash): (i64, String) =
+            sqlx::query_as("SELECT uid,pass_hash FROM accounts WHERE name=$1")
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(StoreError::Auth)?;
+        if !self
+            .password_work(move || bcrypt::verify(pass, &hash))
+            .await?
+            .map_err(|_| StoreError::Worker)?
+        {
+            return Err(StoreError::Auth);
+        }
+        let bytes: [u8; 32] = rand::rng().random();
+        let token = bytes.iter().map(|v| format!("{v:02x}")).collect::<String>();
+        sqlx::query("INSERT INTO sessions(uid,token_hash,expires_at) VALUES($1,$2,now()+interval '72 hours')
+            ON CONFLICT(uid) DO UPDATE SET token_hash=excluded.token_hash, expires_at=excluded.expires_at")
+            .bind(uid).bind(token_hash(&token)).execute(&self.pool).await?;
+        Ok((uid, token))
+    }
+    /// 验证登录令牌及其有效期，返回连接应绑定的身份。
+    pub async fn resolve(&self, token: &str) -> Result<(i64, String), StoreError> {
+        if token.len() != 64 {
+            return Err(StoreError::Auth);
+        }
+        sqlx::query_as("SELECT uid,name FROM sessions JOIN accounts USING(uid) WHERE token_hash=$1 AND expires_at>now()")
+            .bind(token_hash(token)).fetch_optional(&self.pool).await?.ok_or(StoreError::Auth)
+    }
+    /// 按无向关系查询两个账号是否为好友。
+    pub async fn are_friends(&self, a: i64, b: i64) -> Result<bool, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM friends WHERE lo=$1 AND hi=$2)")
+                .bind(a.min(b))
+                .bind(a.max(b))
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+    /// 提交好友申请，或由收件人处理待决申请。
+    pub async fn friend_request(
+        &self,
+        uid: i64,
+        peer: i64,
+        decision: Option<bool>,
+    ) -> Result<(), StoreError> {
+        if uid == peer || peer <= 0 {
+            return Err(StoreError::InvalidRequest);
+        }
+        let (lo, hi) = (uid.min(peer), uid.max(peer));
+        let mut tx = self.pool.begin().await?;
+        // 按 uid 排序锁住这对账号，使交叉申请、接受和重试拥有相同顺序。
+        let accounts: Vec<i64> = sqlx::query_scalar(
+            "SELECT uid FROM accounts WHERE uid IN ($1,$2) ORDER BY uid FOR UPDATE",
+        )
+        .bind(lo)
+        .bind(hi)
+        .fetch_all(&mut *tx)
+        .await?;
+        if accounts.len() != 2 {
+            return Err(StoreError::InvalidRequest);
+        }
+        let friends: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM friends WHERE lo=$1 AND hi=$2)")
+                .bind(lo)
+                .bind(hi)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !friends {
+            if let Some(accept) = decision {
+                let removed =
+                    sqlx::query("DELETE FROM friend_requests WHERE sender=$1 AND recipient=$2")
+                        .bind(peer)
+                        .bind(uid)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                if removed == 0 {
+                    return Err(StoreError::InvalidRequest);
+                }
+                if accept {
+                    sqlx::query("INSERT INTO friends VALUES($1,$2)")
+                        .bind(lo)
+                        .bind(hi)
+                        .execute(&mut *tx)
+                        .await?;
+                    sqlx::query("DELETE FROM friend_requests WHERE sender=$1 AND recipient=$2")
+                        .bind(uid)
+                        .bind(peer)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            } else {
+                sqlx::query("INSERT INTO friend_requests VALUES($1,$2) ON CONFLICT DO NOTHING")
+                    .bind(uid)
+                    .bind(peer)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    /// 读取好友及收到的申请，在线状态由连接注册表填充。
+    pub async fn friends(&self, uid: i64) -> Result<S2cFriendSync, StoreError> {
+        let rows:Vec<(i64,String,bool)>=sqlx::query_as("SELECT a.uid,a.name,false FROM friends f JOIN accounts a
+            ON a.uid=CASE WHEN f.lo=$1 THEN f.hi ELSE f.lo END WHERE f.lo=$1 OR f.hi=$1
+            UNION ALL SELECT a.uid,a.name,true FROM friend_requests r JOIN accounts a ON a.uid=r.sender WHERE r.recipient=$1 ORDER BY 1")
+            .bind(uid).fetch_all(&self.pool).await?;
+        let mut result = S2cFriendSync::default();
+        for (uid, name, pending) in rows {
+            let list = if pending {
+                &mut result.pending
+            } else {
+                &mut result.friends
+            };
+            list.push(FriendItem {
+                uid,
+                name,
+                online: false,
+            });
+        }
+        Ok(result)
+    }
+    /// 在同一事务中写入结算和四份回放，允许按对局编号重试。
+    pub async fn save_match(&self, m: &MatchRecord) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let inserted=sqlx::query("INSERT INTO matches(match_id,room_id,hu_kind,fan) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+            .bind(&m.id).bind(&m.room).bind(m.hu_kind).bind(m.fan).execute(&mut *tx).await?.rows_affected();
+        if inserted != 0 {
+            for seat in 0..4 {
+                sqlx::query("INSERT INTO match_seats(match_id,uid,seat,score,replay) VALUES($1,$2,$3,$4,$5)")
+                    .bind(&m.id).bind(m.players[seat]).bind(seat as i16).bind(m.scores[seat])
+                    .bind(sqlx::types::Json(&m.frames[seat])).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await
+    }
+    /// 读取该账号最近一百局的座位和得分。
+    pub async fn history(&self, uid: i64) -> Result<Vec<MatchSummary>, sqlx::Error> {
+        let rows:Vec<(String,String,i32,i32,i16,i32)>=sqlx::query_as("SELECT match_id,room_id,hu_kind,fan,seat,score
+            FROM matches JOIN match_seats USING(match_id) WHERE uid=$1 ORDER BY finished_at DESC,match_id LIMIT 100")
+            .bind(uid).fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(match_id, room_id, hu_kind, fan, seat, score)| MatchSummary {
+                    match_id,
+                    room_id,
+                    hu_kind,
+                    fan,
+                    seat,
+                    score,
+                },
+            )
+            .collect())
+    }
+    /// 按对局和账号读取该玩家视角的完整消息序列。
+    pub async fn replay(
+        &self,
+        uid: i64,
+        id: &str,
+    ) -> Result<Option<Vec<ReplayFrame>>, sqlx::Error> {
+        let row: Option<sqlx::types::Json<Vec<ReplayFrame>>> =
+            sqlx::query_scalar("SELECT replay FROM match_seats WHERE match_id=$1 AND uid=$2")
+                .bind(id)
+                .bind(uid)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|v| v.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn usernames_are_ascii_and_password_limits_count_bytes() {
+        assert!(valid_credentials("ab_", "1234"));
+        assert!(!valid_credentials("ab", "1234"));
+        assert!(!valid_credentials("麻将abc", "1234"));
+        assert!(!valid_credentials("abc", &"你".repeat(22)));
+    }
+}

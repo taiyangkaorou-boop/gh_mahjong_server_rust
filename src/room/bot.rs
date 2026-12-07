@@ -1,0 +1,177 @@
+//! 电脑玩家只接收与真人相同的本人快照。
+use crate::{
+    ffi::{HandContext, Meld, RuleError},
+    proto::*,
+    tile::Tile,
+};
+use ActionType::*;
+
+fn junk(tile: Tile, hand: &[Tile], seat: u32) -> i32 {
+    let n = hand.iter().filter(|&&t| t == tile).count();
+    let x = tile.wire();
+    if x >= 0x41 {
+        let valuable = x >= 0x51 || x == 0x41 || u32::from(x) == 0x41 + seat;
+        return match (n >= 2, valuable) {
+            (true, true) => -100,
+            (true, false) => -20,
+            (false, true) => 50,
+            (false, false) => 100,
+        };
+    }
+    if n >= 3 {
+        return -80;
+    }
+    if n == 2 {
+        return -40;
+    }
+    let neighbor = |d| {
+        hand.iter()
+            .any(|t| t.wire() >> 4 == x >> 4 && t.wire().abs_diff(x) == d)
+    };
+    if neighbor(1) {
+        -30
+    } else if neighbor(2) {
+        10
+    } else if matches!(x & 15, 1 | 9) {
+        80
+    } else {
+        40
+    }
+}
+
+pub(super) fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleError> {
+    let find = |kind: ActionType| {
+        view.legal_actions
+            .iter()
+            .find(|a| a.r#type == kind as i32)
+            .copied()
+    };
+    let hand: Vec<_> = view
+        .hand
+        .iter()
+        .map(|&b| Tile::try_from(u32::from(b)).map_err(|_| RuleError::InvalidHand))
+        .collect::<Result<_, _>>()?;
+    let own = view
+        .seats
+        .get(view.seat as usize)
+        .ok_or(RuleError::InvalidHand)?;
+    let mut melds = Vec::new();
+    for m in &own.melds {
+        let raw = *m.tiles.get(1).ok_or(RuleError::InvalidHand)?;
+        melds.push(Meld {
+            kind: ActionType::try_from(m.r#type).map_err(|_| RuleError::InvalidHand)?,
+            tile: Tile::try_from(u32::from(raw)).map_err(|_| RuleError::InvalidHand)?,
+            offer: m.offer as u8,
+        });
+    }
+    if let Some(hu) = find(ActHu) {
+        // 沿用旧 AI 的保守报和策略：仅靠海底或绝张凑满八番时继续打。
+        let self_draw = view.phase == 1;
+        let win = Tile::try_from(if self_draw {
+            view.drawn_tile
+        } else {
+            view.offered_tile
+        })
+        .map_err(|_| RuleError::InvalidHand)?;
+        let mut standing = hand.clone();
+        if self_draw {
+            let pos = standing
+                .iter()
+                .position(|&t| t == win)
+                .ok_or(RuleError::InvalidHand)?;
+            standing.remove(pos);
+        }
+        let ctx = HandContext {
+            standing: &standing,
+            melds: &melds,
+            flowers: &[],
+            seat: view.seat as u8,
+            self_draw,
+            fourth_tile: false,
+            last_wall_tile: false,
+            kong: view.kong_draw || view.phase == 3,
+        };
+        if ctx.score(win)?.can_win() && (self_draw || ctx.waits()?.contains(&win)) {
+            return Ok(Some(hu));
+        }
+    }
+    for kind in [ActGangAn, ActGangJia, ActGangMing] {
+        if let Some(a) = find(kind) {
+            return Ok(Some(a));
+        }
+    }
+    if find(ActPass).is_some() {
+        let mut counts = [0u8; 34];
+        for t in &hand {
+            counts[(t.id() - 1) as usize] += 1;
+        }
+        let pairs = counts.iter().filter(|&&n| n >= 2).count();
+        if pairs + melds.iter().filter(|m| m.kind != ActChi).count() >= 3
+            && let Some(a) = find(ActPeng)
+        {
+            return Ok(Some(a));
+        }
+        for a in view
+            .legal_actions
+            .iter()
+            .rev()
+            .filter(|a| a.r#type == ActChi as i32)
+        {
+            if (a.chi_mid - 1..=a.chi_mid + 1).any(|x| {
+                x != a.tile && view.hand.iter().filter(|&&v| u32::from(v) == x).count() == 1
+            }) {
+                return Ok(Some(*a));
+            }
+        }
+        return Ok(find(ActPass));
+    }
+    let mut best = None;
+    for action in view
+        .legal_actions
+        .iter()
+        .filter(|a| a.r#type == ActDiscard as i32)
+    {
+        let tile = Tile::try_from(action.tile).map_err(|_| RuleError::InvalidHand)?;
+        let mut standing = hand.clone();
+        let pos = standing
+            .iter()
+            .position(|&t| t == tile)
+            .ok_or(RuleError::InvalidHand)?;
+        standing.remove(pos);
+        let waits = HandContext {
+            standing: &standing,
+            melds: &melds,
+            flowers: &[],
+            seat: view.seat as u8,
+            self_draw: false,
+            fourth_tile: false,
+            last_wall_tile: false,
+            kong: false,
+        }
+        .waits()?
+        .len();
+        let rank = (
+            waits,
+            if waits == 0 {
+                junk(tile, &hand, view.seat)
+            } else {
+                0
+            },
+        );
+        if best.is_none_or(|(old, _)| rank > old) {
+            best = Some((rank, *action));
+        }
+    }
+    Ok(best.map(|(_, action)| action))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn isolated_winds_precede_valuable_pairs_and_suited_neighbors() {
+        let h = [0x41, 0x41, 0x42, 0x14, 0x15].map(|v| Tile::try_from(v).unwrap());
+        assert!(junk(h[2], &h, 0) > junk(h[3], &h, 0));
+        assert!(junk(h[3], &h, 0) > junk(h[0], &h, 0));
+    }
+}
