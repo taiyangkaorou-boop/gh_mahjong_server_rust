@@ -1,6 +1,6 @@
 //! 连接首包认证、心跳、慢客户端清理与命令分派。
 use super::{peer::Peer, server::Server};
-use crate::{proto::*, room::actor::Command};
+use crate::{proto::*, room::actor::Command, storage::StoreError};
 use axum::extract::ws::{Message as Ws, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
@@ -63,7 +63,14 @@ pub(super) async fn run(mut socket: WebSocket, s: Server) {
         .filter(|e| e.cmd == Cmd::C2sAuth as i32)
         .and_then(|e| e.decode_body::<C2sAuth>().ok());
     let identity = if let Some(auth) = token {
-        s.store.resolve(&auth.token).await.ok()
+        match s.store.resolve(&auth.token).await {
+            Ok(identity) => Some(identity),
+            Err(StoreError::Auth) => None,
+            Err(error) => {
+                tracing::error!(%error, "failed to resolve WebSocket session");
+                None
+            }
+        }
     } else {
         None
     };
@@ -104,9 +111,10 @@ pub(super) async fn run(mut socket: WebSocket, s: Server) {
         writer_peer.close();
     });
     s.lobby.connect(peer.clone(), seq).await;
-    tracing::debug!(user_id = uid, "session authenticated");
+    tracing::trace!(user_id = uid, "session authenticated");
     notify(&s, uid).await;
     let mut limit = ChatLimit::new(Instant::now());
+    let mut reported_invalid_frame = false;
     loop {
         let next = tokio::select! {biased;
             _=closed.changed()=>break,
@@ -121,6 +129,10 @@ pub(super) async fn run(mut socket: WebSocket, s: Server) {
             _ => continue,
         };
         let Ok(env) = Envelope::decode(data) else {
+            if !reported_invalid_frame {
+                tracing::warn!(user_id = uid, "malformed protobuf envelope");
+                reported_invalid_frame = true;
+            }
             continue;
         };
         if !s.lobby.active(&peer).await {
@@ -133,7 +145,7 @@ pub(super) async fn run(mut socket: WebSocket, s: Server) {
     }
     peer.close();
     if s.lobby.disconnect(&peer).await {
-        tracing::debug!(user_id = uid, "session disconnected");
+        tracing::trace!(user_id = uid, "session disconnected");
         notify(&s, uid).await;
     }
     let _ = writer.await;

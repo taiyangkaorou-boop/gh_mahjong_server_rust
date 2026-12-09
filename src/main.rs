@@ -1,17 +1,43 @@
-use gh_mahjong_server_rust::{config::Config, network::server::serve, storage::Store};
-use std::path::PathBuf;
+use anyhow::Context;
+use gh_mahjong_server_rust::{config::Config, network::server::serve, storage::Store, telemetry};
+use std::{path::PathBuf, process::ExitCode};
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+async fn main() -> ExitCode {
+    let _logs = match telemetry::init() {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("FATAL log initialization failed: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run().await {
+        Ok(()) => {
+            tracing::info!("server stopped");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            telemetry::fatal(&error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
-    let cfg = Config::load(path.as_deref())?;
-    let store = Store::open(&cfg.database_url).await?;
-    let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
+    let cfg = Config::load(path.as_deref()).context("load server configuration")?;
+    let store = Store::open(&cfg.database_url)
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::Configuration(_) => {
+                anyhow::anyhow!("invalid database connection configuration")
+            }
+            other => anyhow::Error::from(other),
+        })
+        .context("initialize PostgreSQL")?;
+    let listener = tokio::net::TcpListener::bind(cfg.listen)
+        .await
+        .with_context(|| format!("bind server to {}", cfg.listen))?;
     tracing::info!(address=%listener.local_addr()?,"mahjong server listening");
     serve(listener, store, cfg, shutdown()).await
 }

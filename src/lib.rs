@@ -6,4 +6,5 @@ pub mod network;
 pub mod proto;
 pub mod room;
 pub mod storage;
+pub mod telemetry;
 pub mod tile;

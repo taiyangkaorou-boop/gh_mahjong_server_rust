@@ -34,7 +34,7 @@ async fn persist(store: Store, mut jobs: mpsc::Receiver<MatchRecord>) {
     while let Some(record) = jobs.recv().await {
         let mut backoff = Duration::from_millis(100);
         while let Err(e) = store.save_match(&record).await {
-            tracing::error!(match_id=%record.id,error=%e,"retrying match transaction");
+            tracing::error!(room_id=%record.room, match_id=%record.id, retry_ms=backoff.as_millis() as u64, error=%e, "retrying match transaction");
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(10));
         }
@@ -149,7 +149,10 @@ async fn authorize(s: &Server, h: &HeaderMap) -> Result<i64, StatusCode> {
         .map(|r| r.0)
         .map_err(|e| match e {
             StoreError::Auth => StatusCode::UNAUTHORIZED,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
+            error => {
+                tracing::error!(%error, "failed to resolve HTTP session");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         })
 }
 async fn history(State(s): State<Server>, h: HeaderMap) -> Response {

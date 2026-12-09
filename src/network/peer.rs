@@ -39,8 +39,17 @@ impl Peer {
         self.0.closed.send_replace(true);
     }
     pub fn send(&self, env: Envelope) {
-        if !*self.0.closed.borrow() && self.0.send.try_send(env).is_err() {
-            self.close();
+        if *self.0.closed.borrow() {
+            return;
+        }
+        if let Err(error) = self.0.send.try_send(env) {
+            let already_closed = self.0.closed.send_replace(true);
+            if !already_closed && matches!(error, mpsc::error::TrySendError::Full(_)) {
+                tracing::warn!(
+                    user_id = self.uid(),
+                    "disconnecting slow client with full outgoing queue"
+                );
+            }
         }
     }
 }

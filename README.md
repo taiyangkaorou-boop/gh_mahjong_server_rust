@@ -17,6 +17,22 @@ cargo run --locked --release
 
 也可以把配置文件路径作为第一个参数传给程序，例如 `cargo run --release -- server.toml`。TOML 支持 `listen`、`database_url`、`gm_token`、`max_rooms` 和 `max_connections`。上述三个环境变量分别覆盖文件里的相应设置。默认监听 `0.0.0.0:8080`，房间上限 2000，连接上限 10000。
 
+## 日志与故障定位
+
+服务器同时写控制台标准错误和工作目录下的 `logs/gbmj.YYYY-MM-DD.log`，默认最低级别为 `INFO`。文件按 UTC 自然日轮转，保留当天和前六天，同日重启会追加。启动和运行期间只清理本服务命名的过期日志。
+
+| 级别 | 适合定位的问题 |
+| --- | --- |
+| TRACE | 用户会话的鉴权成功、连接和断开 |
+| INFO | 服务开始监听或正常停止、对局开始或结算 |
+| WARNING | 收到错误格式的协议帧、客户端消费过慢导致发送队列满 |
+| ERROR | 规则引擎失败、房间计时器失败、数据库故障和结算写入重试 |
+| FATAL | 整个服务无法运行，例如启动配置无效、数据库初始化失败、端口绑定失败 |
+
+用 `GBMJ_LOG_LEVEL` 指定最低等级，可选 `trace`、`info`、`warning`、`error`、`fatal`。例如 `warning` 会输出 WARNING、ERROR 和 FATAL。`trace` 开启本服的详细日志，第三方库保留警告和错误。用 `GBMJ_LOG_DIR` 改目录。未设置 `GBMJ_LOG_LEVEL` 时沿用 `RUST_LOG` 的模块过滤。日志初始化失败会在标准错误输出 FATAL 并以非零状态退出。
+
+例如用 `rg -F 'match_id=对局编号' logs` 串起一局的开局、结算及写入重试。根据故障类型还可检索 `room_id`、`user_id` 或 `turn_id`。对局逐步回看使用玩家的牌谱接口。
+
 ## 客户端接口
 
 - `POST /v1/register` 和 `POST /v1/login` 接收含 `user`、`pass` 的 JSON。登录返回 `uid`、`token`。客户端连接 `/ws` 后在 8 秒内发送 `C2S_AUTH`。一个 WebSocket 二进制消息承载一个 `Envelope`。
@@ -42,6 +58,8 @@ cargo run --locked --release
 规则库位于 `cpp_engine/vendor`，保留上游 MIT 许可证。移植处将 GNU 范围 case 展开为标准 C++ 常量，显式声明默认复制构造并消除编译警告。
 
 ## 验证
+
+[1 核、1 GB 预算与 1 Mbps 出口的容量测试](docs/capacity_v0_1_0.md) 给出了 16 至 128 桌的出口、CPU 和操作延迟。
 
 ```powershell
 cargo check --locked --all-targets

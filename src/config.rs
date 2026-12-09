@@ -27,7 +27,15 @@ impl Config {
     /// 加载可选文件并应用部署环境变量。
     pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
         let mut cfg: Self = if let Some(path) = path {
-            toml::from_str(&std::fs::read_to_string(path)?)?
+            let contents = std::fs::read_to_string(path)?;
+            toml::from_str(&contents).map_err(|error: toml::de::Error| {
+                // TOML 的默认错误显示会带上原文，其中可能有数据库密码或 GM 令牌。
+                anyhow::anyhow!(
+                    "invalid configuration in {} at bytes {:?}",
+                    path.display(),
+                    error.span()
+                )
+            })?
         } else {
             Self::default()
         };

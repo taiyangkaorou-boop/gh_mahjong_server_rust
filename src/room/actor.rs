@@ -147,7 +147,7 @@ impl Room {
                     biased;
                     _ = tokio::time::sleep_until(deadline.into()) => {
                         if let Err(e) = self.advance_timer(Instant::now()) {
-                            error!(room_id = %self.id, error = %e, "room timer failed");
+                            error!(room_id = %self.id, match_id = self.game.as_ref().map(|r| r.id.as_str()), error = %e, "room timer failed");
                             return;
                         }
                         if self.abandoned() { return; }
@@ -484,7 +484,7 @@ impl Room {
                 let frames = r.game.apply(s, act, now).map_err(|err| match err {
                     super::state_machine::GameError::NotYourTurn => Code::PermDenied,
                     super::state_machine::GameError::Rules(ref e) => {
-                        error!(room_id=%self.id,error=%e,"rule evaluation failed");
+                        error!(room_id=%self.id, match_id=%r.id, user_id=uid, turn_id=r.game.turn(), error=%e, "rule evaluation failed");
                         Code::BadState
                     }
                     _ => Code::BadState,
