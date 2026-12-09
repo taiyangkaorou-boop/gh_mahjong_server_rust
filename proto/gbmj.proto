@@ -24,6 +24,7 @@ enum Cmd {
   C2S_MATCH_JOIN = 50;
   C2S_MATCH_CANCEL = 51;
   S2C_MATCH_STATE = 52;
+  C2S_PRACTICE_START = 53;
   S2C_ROOM_STATE = 46;
   C2S_ACTION = 80;
   S2C_GAME_EVENT = 81;
@@ -86,6 +87,8 @@ message S2CFriendSync {
   repeated FriendItem friends = 1;
   repeated FriendItem pending = 2;
 }
+
+message C2SPracticeStart {}
 
 message C2SRoomCreate {
   uint32 turn_sec = 1;  // 每回合免费决策秒数，0=服务器默认 10
@@ -150,6 +153,7 @@ message S2CRoomState {
   uint32 phase = 4;
   string invite_hint = 5;
   uint32 turn_sec = 6;  // 本房每回合免费秒数
+  bool practice_test = 8; // 流程测试桌，三家使用摸切策略
   uint32 extra_sec = 7; // 本房每人整局储备秒数
 }
 

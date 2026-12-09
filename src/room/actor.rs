@@ -26,6 +26,7 @@ pub(crate) enum Command {
     Snapshot(u32),
     Invite(Peer),
     Match([Peer; 4]),
+    Practice,
 }
 pub(crate) struct Update {
     pub removed: Vec<i64>,
@@ -85,6 +86,7 @@ impl RoomHandle {
             seats: [0; 4],
             ready: [false; 4],
             game: None,
+            practice_test: false,
             free,
             reserve,
             writer,
@@ -129,6 +131,7 @@ struct Room {
     seats: [i64; 4],
     ready: [bool; 4],
     game: Option<Round>,
+    practice_test: bool,
     free: Duration,
     reserve: Duration,
     writer: mpsc::Sender<MatchRecord>,
@@ -180,7 +183,12 @@ impl Room {
         let bot = (0..4).find(|&s| self.seats[s] < 0 && round.game.awaiting(s));
         let frames = if let Some(seat) = bot {
             let view = round.game.snapshot(seat, now)?;
-            let action = super::bot::decide(&view)?.ok_or(GameError::BadAction)?;
+            let action = if self.practice_test {
+                super::bot::practice_action(&view)
+            } else {
+                super::bot::decide(&view)?
+            }
+            .ok_or(GameError::BadAction)?;
             round.game.apply(seat, action, now)?
         } else {
             round
@@ -197,14 +205,7 @@ impl Room {
         let mut added = 0;
         if fill {
             self.waiting()?;
-            let id = self.id.parse::<i64>().map_err(|_| Code::BadState)?;
-            for s in 0..4 {
-                if self.seats[s] == 0 {
-                    self.seats[s] = -(1 + 4 * id + s as i64);
-                    self.ready[s] = true;
-                    added += 1;
-                }
-            }
+            added = self.fill_empty_seats()?;
             if added == 0 {
                 return Err(Code::RoomFull);
             }
@@ -230,6 +231,18 @@ impl Room {
                 .collect(),
         })
     }
+    fn fill_empty_seats(&mut self) -> Result<usize, Code> {
+        let id = self.id.parse::<i64>().map_err(|_| Code::BadState)?;
+        let mut added = 0;
+        for (seat, uid) in self.seats.iter_mut().enumerate() {
+            if *uid == 0 {
+                *uid = -(1 + 4 * id + seat as i64);
+                self.ready[seat] = true;
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
     fn state(&self, hint: String) -> S2cRoomState {
         S2cRoomState {
             room_id: self.id.clone(),
@@ -253,6 +266,7 @@ impl Room {
                 })
                 .collect(),
             invite_hint: hint,
+            practice_test: self.practice_test,
             turn_sec: self.free.as_secs() as u32,
             extra_sec: self.reserve.as_secs() as u32,
         }
@@ -444,6 +458,15 @@ impl Room {
                 self.owner(uid)?;
                 self.start(false)?;
             }
+            Command::Practice => {
+                self.owner(uid)?;
+                self.waiting()?;
+                self.seats[0] = uid;
+                self.ready[0] = true;
+                self.fill_empty_seats()?;
+                self.practice_test = true;
+                self.start(true)?;
+            }
             Command::Match(peers) => {
                 self.owner(uid)?;
                 self.waiting()?;
@@ -507,6 +530,39 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn practice_starts_three_bots_and_rejects_a_second_start() {
+        let (owner, mut rx, _) = Peer::new(17, "owner".into());
+        let (writer, _jobs) = mpsc::channel(1);
+        let room = RoomHandle::spawn(
+            "123456".into(),
+            owner.clone(),
+            Duration::from_secs(10),
+            Duration::from_secs(20),
+            writer,
+        );
+        room.request(owner.clone(), Command::Practice)
+            .await
+            .unwrap();
+        let state = rx
+            .recv()
+            .await
+            .unwrap()
+            .decode_body::<S2cRoomState>()
+            .unwrap();
+        assert!(state.practice_test);
+        assert_eq!(state.seats[0].uid, 17);
+        assert!(
+            state.seats[1..]
+                .iter()
+                .all(|seat| seat.uid < 0 && seat.ready)
+        );
+        assert_eq!(rx.recv().await.unwrap().cmd, Cmd::S2cDeal as i32);
+        assert!(matches!(
+            room.request(owner, Command::Practice).await,
+            Err(Code::BadState)
+        ));
+    }
     #[tokio::test]
     async fn closing_a_socket_does_not_dismiss_the_room_during_session_replacement() {
         let (old, _one, _) = Peer::new(1, "owner".into());

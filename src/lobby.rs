@@ -159,7 +159,7 @@ impl Lobby {
             RoomHandle::spawn(id, peer.clone(), free, reserve, self.writer.clone()),
         ))
     }
-    pub async fn create(&self, p: &Peer, m: C2sRoomCreate) -> Result<(), Code> {
+    pub async fn create(&self, p: &Peer, m: C2sRoomCreate, practice: bool) -> Result<(), Code> {
         let mut dir = self.dir.lock().await;
         Self::prune(&mut dir);
         if !Self::current(&dir, p)
@@ -169,7 +169,12 @@ impl Lobby {
             return Err(Code::BadState);
         }
         let (id, room) = self.new_room(&dir, p, m.turn_sec, m.extra_sec)?;
-        room.request(p.clone(), Command::Online(p.clone())).await?;
+        let command = if practice {
+            Command::Practice
+        } else {
+            Command::Online(p.clone())
+        };
+        room.request(p.clone(), command).await?;
         dir.membership.insert(p.uid(), id.clone());
         dir.rooms.insert(id, room);
         Ok(())

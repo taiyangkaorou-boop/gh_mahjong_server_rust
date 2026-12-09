@@ -193,7 +193,11 @@ async fn dispatch(s: &Server, p: &Peer, e: &Envelope, limit: &mut ChatLimit) -> 
             push_friends(s, p.uid()).await?;
             return push_friends(s, id).await;
         }
-        Cmd::C2sRoomCreate => return s.lobby.create(p, body(e)?).await,
+        Cmd::C2sRoomCreate => return s.lobby.create(p, body(e)?, false).await,
+        Cmd::C2sPracticeStart => {
+            body::<C2sPracticeStart>(e)?;
+            return s.lobby.create(p, C2sRoomCreate::default(), true).await;
+        }
         Cmd::C2sRoomJoin => {
             return s
                 .lobby

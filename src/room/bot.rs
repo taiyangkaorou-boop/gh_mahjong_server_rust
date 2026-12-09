@@ -39,6 +39,66 @@ fn junk(tile: Tile, hand: &[Tile], seat: u32) -> i32 {
     }
 }
 
+pub(super) fn practice_action(view: &S2cGameSnapshot) -> Option<C2sAction> {
+    if !view.awaiting_action {
+        return None;
+    }
+    let actions = || {
+        view.legal_actions
+            .iter()
+            .filter(|a| a.turn_id == view.turn_id)
+    };
+    for kind in [ActHu, ActGangAn, ActGangJia, ActGangMing, ActPeng, ActChi] {
+        if let Some(action) = actions().find(|a| a.r#type == kind as i32) {
+            return Some(*action);
+        }
+    }
+    let mut discards = actions().filter(|a| a.r#type == ActDiscard as i32);
+    discards
+        .clone()
+        .find(|a| a.tile == view.drawn_tile)
+        .or_else(|| discards.next())
+        .or_else(|| actions().find(|a| a.r#type == ActPass as i32))
+        .copied()
+}
+
+#[cfg(test)]
+mod practice_tests {
+    use super::*;
+    #[test]
+    fn chooses_legal_claim_then_drawn_discard_or_pass() {
+        let action = |kind, tile, turn_id| C2sAction {
+            r#type: kind as i32,
+            tile,
+            turn_id,
+            chi_mid: 18,
+        };
+        let mut view = S2cGameSnapshot {
+            turn_id: 7,
+            awaiting_action: true,
+            drawn_tile: 19,
+            legal_actions: vec![action(ActHu, 17, 6), action(ActPass, 0, 7)],
+            ..Default::default()
+        };
+        for (kind, tile) in [
+            (ActDiscard, 17),
+            (ActDiscard, 19),
+            (ActChi, 18),
+            (ActPeng, 18),
+            (ActGangMing, 18),
+            (ActHu, 18),
+        ] {
+            let next = action(kind, tile, 7);
+            view.legal_actions.push(next);
+            assert_eq!(practice_action(&view), Some(next));
+        }
+        view.legal_actions.truncate(2);
+        assert_eq!(practice_action(&view), Some(action(ActPass, 0, 7)));
+        view.awaiting_action = false;
+        assert_eq!(practice_action(&view), None);
+    }
+}
+
 pub(super) fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleError> {
     let find = |kind: ActionType| {
         view.legal_actions
