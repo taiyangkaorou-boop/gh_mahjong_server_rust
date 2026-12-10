@@ -335,7 +335,12 @@ impl Room {
         let Some(r) = &mut self.game else {
             return;
         };
-        for SeatFrame { seat, mut envelope } in frames {
+        for SeatFrame {
+            seat,
+            mut envelope,
+            replay_tile,
+        } in frames
+        {
             if envelope.cmd == Cmd::S2cSettle as i32
                 && let Some(result) = r.game.settlement.as_mut()
             {
@@ -345,6 +350,7 @@ impl Room {
             r.frames[seat].push(ReplayFrame {
                 at_ms: now.duration_since(r.started).as_millis() as u64,
                 envelope: envelope.encode_to_vec(),
+                private_tile: replay_tile.map(|tile| tile.wire()),
             });
             if !self.offline.contains(&self.seats[seat])
                 && let Some(peer) = self.members.get(&self.seats[seat])
@@ -533,7 +539,7 @@ mod tests {
     #[tokio::test]
     async fn practice_starts_three_bots_and_rejects_a_second_start() {
         let (owner, mut rx, _) = Peer::new(17, "owner".into());
-        let (writer, _jobs) = mpsc::channel(1);
+        let (writer, mut jobs) = mpsc::channel(1);
         let room = RoomHandle::spawn(
             "123456".into(),
             owner.clone(),
@@ -558,6 +564,10 @@ mod tests {
                 .all(|seat| seat.uid < 0 && seat.ready)
         );
         assert_eq!(rx.recv().await.unwrap().cmd, Cmd::S2cDeal as i32);
+        assert!(matches!(
+            jobs.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
         assert!(matches!(
             room.request(owner, Command::Practice).await,
             Err(Code::BadState)

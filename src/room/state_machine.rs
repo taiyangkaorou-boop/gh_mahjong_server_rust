@@ -51,6 +51,8 @@ enum Phase {
 pub struct SeatFrame {
     pub seat: usize,
     pub envelope: Envelope,
+    /// 本视角仅供存档的牌值，独立于实时消息。
+    pub(super) replay_tile: Option<Tile>,
 }
 
 /// 单局状态机，座位按东南西北排列，第一版固定东圈、零号庄家。
@@ -76,6 +78,7 @@ fn frame(seat: usize, cmd: Cmd, body: &impl Message) -> SeatFrame {
     SeatFrame {
         seat,
         envelope: Envelope::with_body(0, cmd, Code::Ok, body),
+        replay_tile: None,
     }
 }
 fn remove(hand: &mut Vec<Tile>, tile: Tile) -> Result<(), GameError> {
@@ -166,7 +169,7 @@ impl Game {
         }
         let mut frames: Vec<_> = (0..4)
             .map(|seat| {
-                frame(
+                let mut deal = frame(
                     seat,
                     Cmd::S2cDeal,
                     &S2cDeal {
@@ -179,7 +182,11 @@ impl Game {
                         extra_left_ms: game.clock.reserve_ms(),
                         turn_ms: game.clock.free_ms(),
                     },
-                )
+                );
+                if seat == 0 {
+                    deal.replay_tile = game.drawn;
+                }
+                deal
             })
             .collect();
         for (seat, flower, left) in flowers {
@@ -247,7 +254,7 @@ impl Game {
     ) {
         for seat in 0..4 {
             let hidden = kind == ActGangAn || (kind == ActDraw && seat != actor);
-            out.push(frame(
+            let mut event = frame(
                 seat,
                 Cmd::S2cGameEvent,
                 &S2cGameEvent {
@@ -266,7 +273,11 @@ impl Game {
                     extra_left_ms: self.clock.reserve_ms(),
                     turn_ms: self.clock.free_ms(),
                 },
-            ));
+            );
+            if kind == ActGangAn && seat == actor {
+                event.replay_tile = tile;
+            }
+            out.push(event);
         }
     }
 
@@ -508,7 +519,7 @@ impl Game {
                     offer: 0,
                 });
                 self.window(Phase::SelfAct, seat, None, now);
-                self.event(out, kind, seat, None, &[], self.wall.len(), now);
+                self.event(out, kind, seat, Some(tile), &[], self.wall.len(), now);
                 self.draw(seat, true, now, out);
             }
             ActGangJia => {

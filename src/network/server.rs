@@ -165,13 +165,27 @@ async fn history(State(s): State<Server>, h: HeaderMap) -> Response {
         Err(e) => internal(e),
     }
 }
-async fn replay(State(s): State<Server>, Path(id): Path<String>, h: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct ReplayQuery {
+    seat: Option<u8>,
+}
+async fn replay(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    h: HeaderMap,
+    Query(query): Query<ReplayQuery>,
+) -> Response {
     let uid = match authorize(&s, &h).await {
         Ok(id) => id,
         Err(status) => return status.into_response(),
     };
-    match s.store.replay(uid, &id).await {
-        Ok(Some(frames)) => Json(frames).into_response(),
+    if query.seat.is_some_and(|seat| seat >= 4) {
+        return failure(StatusCode::BAD_REQUEST, "invalid seat");
+    }
+    match s.store.replay_for_seat(uid, &id, query.seat).await {
+        Ok(Some(frames)) => {
+            ([("Cache-Control", "private, no-store")], Json(frames)).into_response()
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => internal(e),
     }

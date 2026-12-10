@@ -190,6 +190,41 @@ fn fourth_tile_counts_only_copies_visible_before_the_discard() {
 }
 
 #[test]
+fn concealed_kong_records_the_chosen_quad_only_for_its_seats_replay() {
+    let (mut game, _, now) = deal();
+    game.players[0].hand = [1, 1, 1, 1, 2, 2, 2, 2, 3, 4, 5, 6, 7, 8]
+        .map(tile)
+        .to_vec();
+    game.drawn = Some(tile(8));
+    game.wall = [tile(9)].into();
+    let chosen = tile(2);
+    let action = game.action(ActGangAn, Some(chosen), None);
+    let frames = game.apply(0, action, now).unwrap();
+    assert_eq!(frames.len(), 8);
+    for frame in &frames {
+        let event = frame.envelope.decode_body::<S2cGameEvent>().unwrap();
+        if event.r#type == ActGangAn as i32 {
+            assert_eq!(event.tile, 0);
+            assert!(event.tiles.is_empty());
+            assert_eq!(frame.replay_tile, (frame.seat == 0).then_some(chosen));
+        } else {
+            assert_eq!(event.r#type, ActDraw as i32);
+            assert_eq!(
+                event.tile,
+                if frame.seat == 0 {
+                    tile(9).wire().into()
+                } else {
+                    0
+                }
+            );
+            assert_eq!(frame.replay_tile, None);
+        }
+    }
+    assert!(game.players[0].hand.contains(&tile(1)));
+    assert!(!game.players[0].hand.contains(&chosen));
+}
+
+#[test]
 fn another_seats_opening_flower_preserves_bankers_draw_and_hosted_discard() {
     for banker_draws_flower in [false, true] {
         let mut wall = Game::shuffled_wall(&mut StdRng::seed_from_u64(1));
@@ -206,7 +241,10 @@ fn another_seats_opening_flower_preserves_bankers_draw_and_hosted_discard() {
             wall[52]
         };
         let now = Instant::now();
-        let (mut game, _) = Game::deal(wall, now, Duration::from_secs(10), Duration::ZERO).unwrap();
+        let (mut game, frames) =
+            Game::deal(wall, now, Duration::from_secs(10), Duration::ZERO).unwrap();
+        assert_eq!(frames[0].replay_tile, Some(expected));
+        assert!(frames[1..].iter().all(|frame| frame.replay_tile.is_none()));
         assert_eq!(game.players[1].flowers.len(), 1);
         assert_eq!(
             game.snapshot(0, now).unwrap().drawn_tile,

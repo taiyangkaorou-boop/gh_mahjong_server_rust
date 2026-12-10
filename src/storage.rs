@@ -36,6 +36,9 @@ pub struct Store {
 pub struct ReplayFrame {
     pub at_ms: u64,
     pub envelope: Vec<u8>,
+    /// 该座位的庄家开局进张或暗杠牌值。旧牌谱没有此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_tile: Option<u8>,
 }
 /// 完整单局由一个事务入库；match_id 使后台重试幂等。
 pub struct MatchRecord {
@@ -282,12 +285,27 @@ impl Store {
         uid: i64,
         id: &str,
     ) -> Result<Option<Vec<ReplayFrame>>, sqlx::Error> {
-        let row: Option<sqlx::types::Json<Vec<ReplayFrame>>> =
-            sqlx::query_scalar("SELECT replay FROM match_seats WHERE match_id=$1 AND uid=$2")
-                .bind(id)
-                .bind(uid)
-                .fetch_optional(&self.pool)
-                .await?;
+        self.replay_for_seat(uid, id, None).await
+    }
+
+    /// 从已提交的同一局中核实参赛身份并读取指定座位。省略座位时读取本人记录。
+    pub async fn replay_for_seat(
+        &self,
+        uid: i64,
+        id: &str,
+        seat: Option<u8>,
+    ) -> Result<Option<Vec<ReplayFrame>>, sqlx::Error> {
+        let row: Option<sqlx::types::Json<Vec<ReplayFrame>>> = sqlx::query_scalar(
+            "SELECT target.replay FROM match_seats AS member
+                 JOIN match_seats AS target ON target.match_id = member.match_id
+                   AND target.seat = COALESCE($3, member.seat)
+                 WHERE member.match_id = $1 AND member.uid = $2",
+        )
+        .bind(id)
+        .bind(uid)
+        .bind(seat.map(i16::from))
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.map(|v| v.0))
     }
 }

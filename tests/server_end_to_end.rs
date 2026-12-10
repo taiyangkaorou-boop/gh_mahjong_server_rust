@@ -4,7 +4,12 @@ mod client;
 mod workload;
 use anyhow::{Context, Result, ensure};
 use client::Client;
-use gh_mahjong_server_rust::{config::Config, network::server::serve, proto::*, storage::Store};
+use gh_mahjong_server_rust::{
+    config::Config,
+    network::server::serve,
+    proto::*,
+    storage::{ReplayFrame, Store},
+};
 use prost::Message;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -158,6 +163,15 @@ async fn legacy_room_reconnect_bots_settlement_and_private_replay() -> Result<()
     assert_eq!(resume.room_id, room);
     assert_eq!(resume.hand, deal.hand);
     assert!(resume.awaiting_action);
+    let history: Vec<Value> = http
+        .get(format!("{url}/v1/matches"))
+        .bearer_auth(&back.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(history.is_empty());
     let result = back.play(deal).await?;
     assert_eq!(result.scores.iter().sum::<i32>(), 0);
     assert_ne!(result.hu_kind, 4);
@@ -188,6 +202,58 @@ async fn legacy_room_reconnect_bots_settlement_and_private_replay() -> Result<()
             .status(),
         404
     );
+    let own: Vec<ReplayFrame> = serde_json::from_value(Value::Array(replay.clone()))?;
+    assert_eq!(own[0].private_tile.map(u32::from), Some(resume.drawn_tile));
+    for seat in 0..4 {
+        let target = format!("{endpoint}?seat={seat}");
+        let frames: Vec<ReplayFrame> = http
+            .get(&target)
+            .bearer_auth(&back.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let deal = Envelope::decode(frames[0].envelope.as_slice())?.decode_body::<S2cDeal>()?;
+        assert_eq!(deal.seat, seat);
+        assert_eq!(deal.hand.len(), if seat == 0 { 14 } else { 13 });
+        assert_eq!(frames.len(), own.len());
+        for (view, original) in frames.iter().zip(&own) {
+            assert_eq!(view.at_ms, original.at_ms);
+            let env = Envelope::decode(view.envelope.as_slice())?;
+            if env.cmd == Cmd::S2cGameEvent as i32 {
+                let event = env.decode_body::<S2cGameEvent>()?;
+                if event.r#type == ActionType::ActDraw as i32 {
+                    assert_eq!(event.tile != 0, event.seat == seat);
+                }
+            }
+        }
+        assert_eq!(
+            http.get(&target)
+                .bearer_auth(&friend.token)
+                .send()
+                .await?
+                .status(),
+            404
+        );
+    }
+    assert_eq!(
+        http.get(format!("{endpoint}?seat=2"))
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    for invalid in ["-1", "4", "east"] {
+        assert_eq!(
+            http.get(format!("{endpoint}?seat={invalid}"))
+                .bearer_auth(&back.token)
+                .send()
+                .await?
+                .status(),
+            400
+        );
+    }
     let history: Vec<Value> = http
         .get(format!("{url}/v1/matches"))
         .bearer_auth(&back.token)
