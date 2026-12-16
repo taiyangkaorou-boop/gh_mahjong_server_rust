@@ -12,6 +12,30 @@ fn deal() -> (Game, Vec<SeatFrame>, Instant) {
     (game, frames, now)
 }
 #[test]
+fn prevailing_wind_in_deals_and_reconnect_snapshots() {
+    let now = Instant::now();
+    for wind in 0..=4 {
+        let result = Game::deal_round(
+            Game::shuffled_wall(&mut rand::rng()),
+            now,
+            Duration::from_secs(10),
+            Duration::from_secs(20),
+            wind * 4 + 1,
+        );
+        if wind == 4 {
+            assert!(result.is_err());
+            continue;
+        }
+        let (game, frames) = result.unwrap();
+        for (seat, f) in frames.iter().take(4).enumerate() {
+            let deal = f.envelope.decode_body::<S2cDeal>().unwrap();
+            assert_eq!(deal.wind, 0x41 + u32::from(wind));
+            assert_eq!(game.snapshot(seat, now).unwrap().wind, deal.wind);
+        }
+    }
+}
+
+#[test]
 fn deal_hides_other_hands_and_rejects_duplicate_or_old_actions() {
     let (mut game, frames, now) = deal();
     for (seat, frame) in frames.iter().take(4).enumerate() {

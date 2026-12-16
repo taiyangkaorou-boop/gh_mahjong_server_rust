@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use gh_mahjong_server_rust::proto::*;
 use prost::Message;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message as Ws,
@@ -13,6 +13,53 @@ pub struct Client {
     pub uid: i64,
     pub token: String,
     pub socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+/// 保持打牌策略不变，只切换操作前的同步方式，便于分别测量基础快照和听口计算。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SyncMode {
+    Events,
+    Snapshot,
+    Waits,
+}
+struct Probe {
+    mode: SyncMode,
+    seat: u32,
+    samples_us: Vec<u64>,
+}
+impl Probe {
+    async fn act(&mut self, c: &mut Client, kind: ActionType, turn: u32, tile: u32) -> Result<()> {
+        if self.mode != SyncMode::Events {
+            let include_waits = self.mode == SyncMode::Waits;
+            let start = Instant::now();
+            c.send(Cmd::C2sGameSync, &C2sGameSync { include_waits })
+                .await?;
+            let env = c.until(Cmd::S2cGameSnapshot).await?;
+            self.samples_us
+                .push(start.elapsed().as_micros().try_into()?);
+            let s = env.decode_body::<S2cGameSnapshot>()?;
+            ensure!(
+                s.seat == self.seat && s.awaiting_action && s.turn_id == turn,
+                "snapshot for wrong seat or turn"
+            );
+            ensure!(
+                s.legal_actions
+                    .iter()
+                    .any(|a| a.r#type == kind as i32 && a.tile == tile && a.turn_id == turn),
+                "missing expected legal action"
+            );
+            ensure!(
+                s.waits.is_empty()
+                    || include_waits
+                        && s.waits
+                            .iter()
+                            .all(|h| (1..=4).contains(&h.remaining)
+                                && (h.self_draw || h.discard_win)),
+                "bad waiting tiles"
+            );
+        }
+        c.act(kind, turn, tile).await
+    }
 }
 impl Client {
     pub async fn register(http: &reqwest::Client, base: &str, name: String) -> Result<Self> {
@@ -90,21 +137,28 @@ impl Client {
             }
         }
     }
-    /// 仅依靠旧客户端可见事件完成整局，用于同时验证摸牌隐私和响应时序。
-    pub async fn play(&mut self, deal: S2cDeal) -> Result<S2cSettle> {
+    /// 默认只依靠旧客户端可见事件完成整局，可选在每个决策点核对服务端快照。
+    pub async fn play(&mut self, deal: S2cDeal, mode: SyncMode) -> Result<(S2cSettle, Vec<u64>)> {
         let seat = deal.seat;
+        let mut probe = Probe {
+            mode,
+            seat,
+            samples_us: Vec::new(),
+        };
         if seat == deal.banker {
-            self.act(
-                ActionType::ActDiscard,
-                deal.turn_id,
-                u32::from(*deal.hand.last().context("empty hand")?),
-            )
-            .await?;
+            probe
+                .act(
+                    self,
+                    ActionType::ActDiscard,
+                    deal.turn_id,
+                    u32::from(*deal.hand.last().context("empty hand")?),
+                )
+                .await?;
         }
         loop {
             let env = self.next().await?;
             if env.cmd == Cmd::S2cSettle as i32 {
-                return Ok(env.decode_body()?);
+                return Ok((env.decode_body()?, probe.samples_us));
             }
             if env.cmd != Cmd::S2cGameEvent as i32 {
                 continue;
@@ -113,11 +167,13 @@ impl Client {
             match ActionType::try_from(e.r#type)? {
                 ActionType::ActDraw if e.seat == seat => {
                     ensure!(e.tile != 0, "own draw hidden");
-                    self.act(ActionType::ActDiscard, e.turn_id, e.tile).await?;
+                    probe
+                        .act(self, ActionType::ActDiscard, e.turn_id, e.tile)
+                        .await?;
                 }
                 ActionType::ActDraw => ensure!(e.tile == 0, "opponent draw exposed"),
                 ActionType::ActDiscard | ActionType::ActGangJia if e.seat != seat => {
-                    self.act(ActionType::ActPass, e.turn_id, 0).await?
+                    probe.act(self, ActionType::ActPass, e.turn_id, 0).await?
                 }
                 _ => {}
             }

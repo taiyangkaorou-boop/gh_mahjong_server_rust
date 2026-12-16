@@ -21,6 +21,7 @@ enum Cmd {
   C2S_ROOM_START = 45;
   C2S_ROOM_LEAVE = 47;
   C2S_ROOM_READY = 48;
+  S2C_ROOM_EXIT = 49;
   C2S_MATCH_JOIN = 50;
   C2S_MATCH_CANCEL = 51;
   S2C_MATCH_STATE = 52;
@@ -73,8 +74,9 @@ enum ActionType {
 message C2SAuth { string token = 1; }
 message S2CAuth { int64 uid = 1; string name = 2; }
 
-message C2SChat { bytes text = 1; }
-message S2CChat { int64 uid = 1; bytes text = 2; }
+message C2SChat { bytes text = 1; bool room_only = 2; }
+message S2CChat { int64 uid = 1; bytes text = 2; string room_id = 3; string name = 4; }
+message C2SFriendList {}
 
 message C2SFriendAsk { int64 peer = 1; }
 message C2SFriendResp { int64 peer = 1; bool accept = 2; }
@@ -88,25 +90,47 @@ message S2CFriendSync {
   repeated FriendItem pending = 2;
 }
 
-message C2SPracticeStart {}
+// 0 保留原自动测试桌。1、2、3 分别为简单、普通、困难，真人自行操作。
+message C2SPracticeStart { uint32 bot_level = 1; }
 
 message C2SRoomCreate {
   uint32 turn_sec = 1;  // 每回合免费决策秒数，0=服务器默认 10
   uint32 extra_sec = 2; // 每人整局储备秒数，0=服务器默认 20
+  bool sixteen = 3; // 旧客户端省略时仍为单盘
 }
-message C2SRoomJoin { string room_id = 1; }
+message C2SRoomJoin { string room_id = 1; bool accept_sixteen = 2; }
 message C2SRoomSit { uint32 seat = 1; }
 message C2SRoomKick { int64 uid = 1; }
 message C2SRoomInvite { int64 uid = 1; }
 message C2SRoomStart {}
 message C2SRoomLeave {}
 message C2SRoomReady { bool ready = 1; }
+message S2CRoomExit { string room_id = 1; bool kicked = 2; }
 
 // 扩展客户端主动使用这些命令。旧客户端继续使用手动建房与加房。
-message C2SMatchJoin {}
+message C2SMatchJoin { bool sixteen = 1; }
 message C2SMatchCancel {}
-message S2CMatchState { bool queued = 1; }
-message C2SGameSync {}
+message S2CMatchState { bool queued = 1; bool sixteen = 2; }
+message C2SGameSync { bool include_waits = 1; }
+
+// 数组都按本盘东南西北排列，跨盘请按 UID 对应到同一玩家。
+message CompetitionView {
+  string id = 1;
+  bool ranked = 2;
+  uint32 hand = 3; // 1..16
+  repeated int64 players = 4;
+  repeated int32 totals = 5;
+  repeated uint32 ranks = 6;
+  bool complete = 7;
+  repeated uint32 standard_twelfths = 8; // 仅最终结算，数值除以 12 得标准分
+}
+message WaitHint {
+  uint32 discard = 1; // 0 为当前十三张的听口，否则表示打出此牌后
+  uint32 tile = 2;
+  uint32 remaining = 3; // 未见张数，仅依据本人手牌、本人暗杠和桌面公开信息
+  bool self_draw = 4;
+  bool discard_win = 5;
+}
 
 message MeldView {
   ActionType type = 1;
@@ -138,6 +162,9 @@ message S2CGameSnapshot {
   uint32 wind = 16;
   uint32 drawn_tile = 17; // 仅当前摸牌者可见
   bool kong_draw = 18;    // 当前进张是否为杠后直接补牌
+  CompetitionView competition = 19;
+  repeated WaitHint waits = 20;
+  uint32 recovery_ms = 21; // 重启重连等待中，暂停操作和计时
 }
 
 message SeatInfo {
@@ -155,6 +182,11 @@ message S2CRoomState {
   uint32 turn_sec = 6;  // 本房每回合免费秒数
   bool practice_test = 8; // 流程测试桌，三家使用摸切策略
   uint32 extra_sec = 7; // 本房每人整局储备秒数
+  bool sixteen = 9;
+  CompetitionView competition = 10;
+  uint32 next_hand_ms = 11;
+  uint32 recovery_ms = 12;
+  uint32 bot_level = 13;
 }
 
 message C2SAction {
@@ -186,6 +218,7 @@ message S2CDeal {
   uint32 wait_ms = 6;
   repeated uint32 extra_left_ms = 7;
   uint32 turn_ms = 8;
+  CompetitionView competition = 9;
 }
 
 message FanItem {
@@ -202,4 +235,5 @@ message S2CSettle {
   bytes hands = 6;
   uint32 discarder = 7;
   string match_id = 8; // 用于查询本人的已结束对局回放
+  CompetitionView competition = 9;
 }

@@ -31,6 +31,7 @@ mod tests {
         let env = Envelope::decode(wire.as_slice()).unwrap();
         let chat = C2sChat {
             text: b"hi".to_vec(),
+            room_only: false,
         };
         assert_eq!(env.decode_body::<C2sChat>().unwrap(), chat);
         assert_eq!(env, Envelope::with_body(7, Cmd::C2sChat, Code::Ok, &chat));
@@ -42,6 +43,22 @@ mod tests {
         let env = Envelope::with_body(0, Cmd::C2sRoomStart, Code::Ok, &C2sRoomStart {});
         assert_eq!(env.encode_to_vec(), [16, 45]);
         assert_eq!(env.decode_body::<C2sRoomStart>().unwrap(), C2sRoomStart {});
+    }
+
+    #[test]
+    fn single_hand_and_legacy_sync_stay_wire_compatible() {
+        assert!(
+            !C2sRoomCreate::decode([8, 10, 16, 20].as_slice())
+                .unwrap()
+                .sixteen
+        );
+        assert!(C2sMatchJoin::default().encode_to_vec().is_empty());
+        assert!(C2sGameSync::default().encode_to_vec().is_empty());
+        let req = C2sMatchJoin { sixteen: true };
+        assert_eq!(
+            C2sMatchJoin::decode(req.encode_to_vec().as_slice()).unwrap(),
+            req
+        );
     }
 
     #[test]

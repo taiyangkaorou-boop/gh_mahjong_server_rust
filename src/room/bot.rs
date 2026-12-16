@@ -1,16 +1,16 @@
 //! 电脑玩家只接收与真人相同的本人快照。
 use crate::{
-    ffi::{HandContext, Meld, RuleError},
+    ffi::{HandContext, RuleError},
     proto::*,
     tile::Tile,
 };
 use ActionType::*;
 
-fn junk(tile: Tile, hand: &[Tile], seat: u32) -> i32 {
+fn junk(tile: Tile, hand: &[Tile], seat: u32, wind: u32) -> i32 {
     let n = hand.iter().filter(|&&t| t == tile).count();
     let x = tile.wire();
     if x >= 0x41 {
-        let valuable = x >= 0x51 || x == 0x41 || u32::from(x) == 0x41 + seat;
+        let valuable = x >= 0x51 || u32::from(x) == wind || u32::from(x) == 0x41 + seat;
         return match (n >= 2, valuable) {
             (true, true) => -100,
             (true, false) => -20,
@@ -99,31 +99,53 @@ mod practice_tests {
     }
 }
 
-pub(super) fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleError> {
+/// 简单档沿用测试桌策略；普通档按牌型取舍；困难档优先保证八番并比较有效进张。
+pub(super) fn choose(view: &S2cGameSnapshot, level: u32) -> Result<Option<C2sAction>, RuleError> {
+    if !view.awaiting_action {
+        return Ok(None);
+    }
+    match level {
+        0 | 1 => Ok(practice_action(view)),
+        2 => decide(view),
+        3 => {
+            if let Some(hu) = view.legal_actions.iter().find(|a| a.r#type == ActHu as i32) {
+                return Ok(Some(*hu));
+            }
+            let hints = super::waits::hints(view)?;
+            let mut best = None;
+            for action in &view.legal_actions {
+                // 已有达标听口时保留门清，避免一次无关的吃碰破坏八番。
+                let discard = match action.r#type() {
+                    ActPass => 0,
+                    ActDiscard => action.tile,
+                    _ => continue,
+                };
+                let quality = hints
+                    .iter()
+                    .filter(|h| h.discard == discard)
+                    .map(|h| h.remaining * (u32::from(h.self_draw) + 3 * u32::from(h.discard_win)))
+                    .sum::<u32>();
+                if quality > 0 && best.is_none_or(|(score, _)| quality > score) {
+                    best = Some((quality, *action));
+                }
+            }
+            if let Some((_, action)) = best {
+                return Ok(Some(action));
+            }
+            decide(view)
+        }
+        _ => Err(RuleError::InvalidHand),
+    }
+}
+
+fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleError> {
     let find = |kind: ActionType| {
         view.legal_actions
             .iter()
             .find(|a| a.r#type == kind as i32)
             .copied()
     };
-    let hand: Vec<_> = view
-        .hand
-        .iter()
-        .map(|&b| Tile::try_from(u32::from(b)).map_err(|_| RuleError::InvalidHand))
-        .collect::<Result<_, _>>()?;
-    let own = view
-        .seats
-        .get(view.seat as usize)
-        .ok_or(RuleError::InvalidHand)?;
-    let mut melds = Vec::new();
-    for m in &own.melds {
-        let raw = *m.tiles.get(1).ok_or(RuleError::InvalidHand)?;
-        melds.push(Meld {
-            kind: ActionType::try_from(m.r#type).map_err(|_| RuleError::InvalidHand)?,
-            tile: Tile::try_from(u32::from(raw)).map_err(|_| RuleError::InvalidHand)?,
-            offer: m.offer as u8,
-        });
-    }
+    let (hand, melds) = super::waits::own_hand(view)?;
     if let Some(hu) = find(ActHu) {
         // 沿用旧 AI 的保守报和策略：仅靠海底或绝张凑满八番时继续打。
         let self_draw = view.phase == 1;
@@ -146,6 +168,7 @@ pub(super) fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleEr
             melds: &melds,
             flowers: &[],
             seat: view.seat as u8,
+            prevailing: view.wind.saturating_sub(0x41) as u8,
             self_draw,
             fourth_tile: false,
             last_wall_tile: false,
@@ -203,6 +226,7 @@ pub(super) fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleEr
             melds: &melds,
             flowers: &[],
             seat: view.seat as u8,
+            prevailing: view.wind.saturating_sub(0x41) as u8,
             self_draw: false,
             fourth_tile: false,
             last_wall_tile: false,
@@ -213,7 +237,7 @@ pub(super) fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleEr
         let rank = (
             waits,
             if waits == 0 {
-                junk(tile, &hand, view.seat)
+                junk(tile, &hand, view.seat, view.wind)
             } else {
                 0
             },
@@ -229,9 +253,37 @@ pub(super) fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleEr
 mod tests {
     use super::*;
     #[test]
+    fn levels_use_only_the_legal_options_and_keep_an_eight_fan_wait() {
+        let action = |kind, tile| C2sAction {
+            r#type: kind as i32,
+            tile,
+            ..Default::default()
+        };
+        let mut v = S2cGameSnapshot {
+            turn_id: 0,
+            seat: 1,
+            wind: 0x41,
+            seats: vec![GameSeatView::default(); 4],
+            hand: vec![
+                0x11, 0x12, 0x13, 0x11, 0x12, 0x13, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x41,
+            ],
+            legal_actions: vec![action(ActChi, 0x14), action(ActPass, 0)],
+            awaiting_action: true,
+            ..Default::default()
+        };
+        v.legal_actions[0].chi_mid = 0x15;
+        assert_eq!(choose(&v, 1).unwrap(), Some(v.legal_actions[0]));
+        assert!(v.legal_actions.contains(&choose(&v, 2).unwrap().unwrap()));
+        assert_eq!(choose(&v, 3).unwrap(), Some(v.legal_actions[1]));
+        assert!(choose(&v, 4).is_err());
+        v.awaiting_action = false;
+        assert_eq!(choose(&v, 3).unwrap(), None);
+    }
+    #[test]
     fn isolated_winds_precede_valuable_pairs_and_suited_neighbors() {
         let h = [0x41, 0x41, 0x42, 0x14, 0x15].map(|v| Tile::try_from(v).unwrap());
-        assert!(junk(h[2], &h, 0) > junk(h[3], &h, 0));
-        assert!(junk(h[3], &h, 0) > junk(h[0], &h, 0));
+        assert!(junk(h[2], &h, 0, 0x41) > junk(h[3], &h, 0, 0x41));
+        assert!(junk(h[3], &h, 0, 0x41) > junk(h[0], &h, 0, 0x41));
+        assert!(junk(h[2], &h, 0, 0x42) < junk(h[2], &h, 0, 0x41));
     }
 }

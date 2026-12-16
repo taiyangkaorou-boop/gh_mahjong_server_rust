@@ -55,9 +55,10 @@ pub struct SeatFrame {
     pub(super) replay_tile: Option<Tile>,
 }
 
-/// 单局状态机，座位按东南西北排列，第一版固定东圈、零号庄家。
+/// 单盘状态机，座位按当前门风排列，零号为本盘庄家。
 #[derive(Clone)]
 pub struct Game {
+    prevailing: u8,
     players: [Player; 4],
     wall: VecDeque<Tile>,
     phase: Phase,
@@ -111,6 +112,21 @@ impl Game {
         free: Duration,
         reserve: Duration,
     ) -> Result<(Self, Vec<SeatFrame>), GameError> {
+        Self::deal_round(wall, now, free, reserve, 1)
+    }
+
+    /// 各盘按当前门风排序，东家固定为 0，圈风独立参与算番。
+    pub(super) fn deal_round(
+        wall: Vec<Tile>,
+        now: Instant,
+        free: Duration,
+        reserve: Duration,
+        hand: u8,
+    ) -> Result<(Self, Vec<SeatFrame>), GameError> {
+        if !(1..=super::competition::HANDS).contains(&hand) {
+            return Err(GameError::BadAction);
+        }
+        let prevailing = (hand - 1) / 4;
         if now
             .checked_add(free)
             .and_then(|t| t.checked_add(reserve))
@@ -130,11 +146,13 @@ impl Game {
             }
         }
         let mut game = Self {
+            prevailing,
             players: Default::default(),
             wall: wall.into(),
             phase: Phase::SelfAct,
             current: 0,
-            turn: 1,
+            // 各盘使用不同编号段，上一盘的延迟请求不能在下一盘生效。
+            turn: (u32::from(hand - 1) << 16) + 1,
             offered: None,
             drawn: None,
             after_kong: false,
@@ -176,11 +194,12 @@ impl Game {
                         seat: seat as u32,
                         hand: bytes(&game.players[seat].hand),
                         banker: 0,
-                        wind: 0x41,
+                        wind: 0x41 + u32::from(prevailing),
                         turn_id: game.turn,
                         wait_ms: game.wait_ms(seat, now),
                         extra_left_ms: game.clock.reserve_ms(),
                         turn_ms: game.clock.free_ms(),
+                        competition: None,
                     },
                 );
                 if seat == 0 {
@@ -313,6 +332,7 @@ impl Game {
             melds: &p.melds,
             flowers: &p.flowers,
             seat: seat as u8,
+            prevailing: self.prevailing,
             self_draw,
             fourth_tile,
             last_wall_tile: self.wall.is_empty(),
@@ -411,7 +431,7 @@ impl Game {
             turn_ms: self.clock.free_ms(),
             legal_actions: self.legal_actions(seat)?,
             banker: 0,
-            wind: 0x41,
+            wind: 0x41 + u32::from(self.prevailing),
             room_id: String::new(),
             drawn_tile: if self.phase == Phase::SelfAct && seat == self.current {
                 self.drawn.map_or(0, |t| t.wire().into())
@@ -419,6 +439,7 @@ impl Game {
                 0
             },
             kong_draw: self.phase == Phase::SelfAct && seat == self.current && self.after_kong,
+            ..Default::default()
         })
     }
 
@@ -669,6 +690,7 @@ impl Game {
                 discarder: discarder as u32,
                 hands: Vec::new(),
                 match_id: String::new(),
+                competition: None,
             },
             out,
         );
@@ -686,18 +708,17 @@ impl Game {
         }
         self.settlement = Some(result);
     }
-    /// 每次处理当前窗口的到期或托管座位；不会把前一窗口的超时带到新窗口。
-    pub fn tick(&mut self, hosted: [bool; 4], now: Instant) -> Result<Vec<SeatFrame>, GameError> {
-        let turn = self.turn;
-        let mut out = Vec::new();
+    /// 超时、断线代打也生成普通玩家动作，使恢复日志不依赖重启时的在线状态。
+    pub(super) fn automatic_action(
+        &self,
+        hosted: [bool; 4],
+        now: Instant,
+    ) -> Result<Option<(usize, C2sAction)>, GameError> {
         for (seat, host) in hosted.into_iter().enumerate() {
-            if self.turn != turn {
-                break;
-            }
             if !self.waiting(seat) || (!host && now < self.clock.deadline(seat)) {
                 continue;
             }
-            let a = if self.phase == Phase::SelfAct {
+            let action = if self.phase == Phase::SelfAct {
                 let tile = self
                     .drawn
                     .or_else(|| self.players[seat].hand.last().copied())
@@ -706,6 +727,18 @@ impl Game {
             } else {
                 self.action(ActPass, None, None)
             };
+            return Ok(Some((seat, action)));
+        }
+        Ok(None)
+    }
+
+    /// 每次处理当前窗口的到期或托管座位；不会把前一窗口的超时带到新窗口。
+    pub fn tick(&mut self, hosted: [bool; 4], now: Instant) -> Result<Vec<SeatFrame>, GameError> {
+        let turn = self.turn;
+        let mut out = Vec::new();
+        while self.turn == turn
+            && let Some((seat, a)) = self.automatic_action(hosted, now)?
+        {
             out.extend(self.apply(seat, a, now)?);
         }
         Ok(out)

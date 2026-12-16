@@ -2,6 +2,31 @@
 use serde::Deserialize;
 use std::{net::SocketAddr, path::Path};
 
+/// 运营阈值。只影响段位展示和送交人工复核的告警，不会自动处罚。
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub rank_thresholds: [i32; 6],
+    pub tables_per_day: i32,
+    pub discards_per_game: i32,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            rank_thresholds: [0, 10, 30, 60, 100, 160],
+            tables_per_day: 3,
+            discards_per_game: 3,
+        }
+    }
+}
+impl Policy {
+    /// 排名使用未取整的标准分，门槛以整分配置。
+    pub fn level(&self, twelfths: i64) -> usize {
+        self.rank_thresholds
+            .partition_point(|&x| i64::from(x) * 12 <= twelfths)
+    }
+}
+
 /// 部署配置，可通过 TOML 和环境变量设置。
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -11,6 +36,7 @@ pub struct Config {
     pub gm_token: String,
     pub max_rooms: usize,
     pub max_connections: usize,
+    pub policy: Policy,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -20,6 +46,7 @@ impl Default for Config {
             gm_token: String::new(),
             max_rooms: 2000,
             max_connections: 10000,
+            policy: Policy::default(),
         }
     }
 }
@@ -54,6 +81,13 @@ impl Config {
     /// 检查数据库配置和连接、房间数量上限。
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
+            self.policy.rank_thresholds[0] == 0
+                && self.policy.rank_thresholds.windows(2).all(|w| w[0] < w[1])
+                && self.policy.tables_per_day > 0
+                && (1..=16).contains(&self.policy.discards_per_game),
+            "invalid rank thresholds or review limits"
+        );
+        anyhow::ensure!(
             !self.database_url.trim().is_empty(),
             "set DATABASE_URL or database_url"
         );
@@ -71,6 +105,29 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn respects_fractional_rank_boundaries_and_validates_policy() {
+        let mut cfg = Config {
+            database_url: "test".into(),
+            ..Default::default()
+        };
+        for (points, level) in [
+            (0, 1),
+            (119, 1),
+            (120, 2),
+            (360, 3),
+            (720, 4),
+            (1200, 5),
+            (1920, 6),
+        ] {
+            assert_eq!(cfg.policy.level(points), level);
+        }
+        cfg.policy.tables_per_day = 0;
+        assert!(cfg.validate().is_err());
+        cfg.policy.tables_per_day = 4;
+        cfg.policy.rank_thresholds[1] = 0;
+        assert!(cfg.validate().is_err());
+    }
     #[test]
     fn configuration_rejects_unknown_fields_and_invalid_limits() {
         let mut cfg: Config =

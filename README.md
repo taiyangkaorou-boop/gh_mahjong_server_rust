@@ -1,6 +1,8 @@
 # 国标麻将 Rust 服务端
 
-单进程 Tokio 服务提供 HTTP 注册和登录、WebSocket 对局、好友和聊天、四人匹配、断线重连、GM 后台与电脑玩家。每个房间各有一个有界收件箱。PostgreSQL 保存账号、好友、战绩和已结算对局的回放。进行中的房间保存在内存中。
+v0.2.0 提供单局、16 局好友赛、16 局计分赛和三档人机练习。单进程 Tokio 服务通过 HTTP 和 WebSocket 接入，每个房间独占一个有界收件箱。PostgreSQL 保存账号、好友、行牌恢复日志、战绩、牌谱、段位和 GM 复核记录。
+
+参阅 [v0.2.0 玩法、接口与升级说明](docs/release_v0_2_0.md) 和 [配套客户端](https://github.com/taiyangkaorou-boop/gh_mahjong_client/tree/v0.2.0)。
 
 ## 本地运行
 
@@ -13,9 +15,9 @@ $env:GBMJ_GM_TOKEN = "YOUR_ADMIN_TOKEN"
 cargo run --locked --release
 ```
 
-`GET /healthz` 返回 `ok`。访问 `/gm` 可查看房间、为指定房间的空座位加入已准备的电脑玩家。GM 路由随非空管理令牌启用。房主入座、所有座位准备后仍由房主开局。
+`GET /healthz` 返回 `ok`。设置非空管理令牌后，访问 `/gm` 可查看房间、给单局房间添加指定难度的电脑、复核举报和异常告警、封禁或解封账号。房主入座、所有座位准备后由房主开局。
 
-也可以把配置文件路径作为第一个参数传给程序，例如 `cargo run --release -- server.toml`。TOML 支持 `listen`、`database_url`、`gm_token`、`max_rooms` 和 `max_connections`。上述三个环境变量分别覆盖文件里的相应设置。默认监听 `0.0.0.0:8080`，房间上限 2000，连接上限 10000。
+也可以把配置文件路径作为第一个参数传给程序，例如 `cargo run --release -- server.toml`。TOML 支持 `listen`、`database_url`、`gm_token`、`max_rooms`、`max_connections` 和 [policy 段位与告警策略](docs/release_v0_2_0.md)。上述三个环境变量分别覆盖文件里的相应设置。默认监听 `0.0.0.0:8080`，房间上限 2000，连接上限 10000。
 
 ## 日志与故障定位
 
@@ -38,7 +40,7 @@ cargo run --locked --release
 - `POST /v1/register` 和 `POST /v1/login` 接收含 `user`、`pass` 的 JSON。登录返回 `uid`、`token`。客户端连接 `/ws` 后在 8 秒内发送 `C2S_AUTH`。一个 WebSocket 二进制消息承载一个 `Envelope`。
 - 手动建房、入座、准备、动作和结算沿用旧协议。匹配客户端可发送空消息 `C2S_MATCH_JOIN`（50）或 `C2S_MATCH_CANCEL`（51）。服务端用 `S2C_MATCH_STATE`（52）告知排队状态，凑齐四人后按排队顺序落座并直接发牌。
 - 新客户端重连认证后发送 `C2S_GAME_SYNC`（84）。回复 `S2C_GAME_SNAPSHOT`（85）包含自己的手牌、公开牌面、阶段、回合号、计时和本人合法动作。对手暗杠只显示类型。旧客户端继续接收原房间状态和对局事件。
-- `GET /v1/matches` 返回本人最近 100 局的战绩。`GET /v1/replays/{match_id}` 默认返回本人视角，加 `?seat=0` 至 `?seat=3` 可分别读取东、南、西、北家的视角。请求使用 `Authorization: Bearer <token>`。只有本局入座玩家在结算事务提交后能读取四家的记录。未登录返回 401，座位参数非法返回 400，未参赛、记录不存在或尚未提交返回 404。
+- `GET /v1/matches` 返回本人最近 100 盘战绩。`GET /v1/replays/{match_id}` 默认返回本人视角，加 `?seat=0` 至 `?seat=3` 可分别读取东、南、西、北家的视角。请求使用 `Authorization: Bearer <token>`。结算提交后仅参赛者可读，另可在整场结束后由参赛者主动分享给持码的登录用户。未登录返回 401，非法座位返回 400，未获授权或没有记录返回 404。
 - 四个视角逐帧对齐，切换时保留数组下标，同一毫秒可能有多帧。`at_ms` 是距开局的毫秒数，`envelope` 是与实时消息相同的 Protobuf 字节数组。新牌谱的可选 JSON 字段 `private_tile` 使用协议牌值，仅出现在庄家视角的发牌帧（补花后的开局进张）和暗杠者视角的暗杠帧（实际杠牌）。其他玩家的摸牌在该视角中仍然盖住。旧牌谱也可切换座位，遇到缺少牌值的暗杠应保留未知状态。
 
 完整字段见 [Protobuf 定义](proto/gbmj.proto)。旧接口语义参照 [Go 服务 v0.0.2 客户端文档](https://github.com/taiyangkaorou-boop/GB_mahjong_server/blob/v0.0.2/docs/frontend-api.md)。
@@ -52,7 +54,7 @@ cargo run --locked --release
 | [network](src/network) 与 [lobby](src/lobby.rs) | 连接替换、鉴权、匹配、房间索引与 GM 接口 |
 | [room](src/room) | 房间任务、时钟、状态机、响应优先级、快照和 AI 决策 |
 | [ffi](src/ffi) 与 [C ABI](cpp_engine/include/rule_engine.h) | 校验牌号、张数和副露，把规则库的算番、听口和动作集合转换为 Rust 类型 |
-| [storage](src/storage.rs) 与 [数据库表](src/storage/schema.sql) | 账号、好友、会话与异步结算落库 |
+| [storage](src/storage.rs) 与 [数据库表](src/storage/schema.sql) | 账号、好友、会话、恢复日志、结算、排行榜、牌谱授权和管理记录 |
 
 绝张按该次弃牌之前已经亮出的同种牌数判定。庄家的最后进张单独记录，开局其他座位补花时保留这一张；庄家第十四张本身为花牌时追踪其补牌。
 
@@ -60,15 +62,16 @@ cargo run --locked --release
 
 ## 验证
 
-[1 核、1 GB 预算与 1 Mbps 出口的容量测试](docs/capacity_v0_1_0.md) 给出了 16 至 128 桌的出口、CPU 和操作延迟。
+[历史容量测试](docs/capacity_v0_1_0.md) 记录旧版本在 1 核、1 GB 和 1 Mbps 预算下的表现。v0.2.0 新增逐步持久化与可选听牌计算，正式部署前应按实际磁盘、数据库与网络条件重新压测。
 
 ```powershell
 cargo check --locked --all-targets
 cargo test --locked
+cargo test --locked --example load_test
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-使用专用测试库运行数据库和真实网络集成测试。这些测试会创建随机命名的账号、对局和回放记录。
+使用独立、空闲的测试库运行数据库和真实网络集成测试。测试会创建随机命名的账号、对局和回放记录，启动并结束本地测试进程，等待真实的 10 秒局间倒计时和 60 秒重连窗口。请勿使用生产库。
 
 ```powershell
 $env:GBMJ_TEST_DATABASE_URL = "postgres://mahjong:YOUR_PASSWORD@127.0.0.1:5432/mahjong_test"
@@ -80,3 +83,5 @@ cargo test --locked -- --include-ignored
 ```powershell
 cargo run --locked --release --example load_test -- 127.0.0.1:8080 64
 ```
+
+最后可加 `--sync` 或 `--waits`，在每次弃牌或过牌前请求基础快照或附听口的快照。两种模式都验证座位、回合、合法动作，并输出快照往返时间的 P50、P95、P99 和最大值，单位为微秒。参阅 [v0.2.0 发布前验证](docs/release_v0_2_0.md#发布前验证)。

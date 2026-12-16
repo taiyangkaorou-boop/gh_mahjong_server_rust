@@ -1,0 +1,146 @@
+//! 一场四圈十六盘比赛。计分始终按初始参赛顺序，发牌时才投影到本盘的门风。
+use crate::proto::CompetitionView;
+use serde::{Deserialize, Serialize};
+
+// 世界麻将组织《麻将竞赛规则》附件四座位调换表，每行是各圈首盘的东南西北家。
+const OPENING: [[usize; 4]; 4] = [[0, 1, 2, 3], [1, 0, 3, 2], [2, 3, 1, 0], [3, 2, 0, 1]];
+pub(crate) const HANDS: u8 = 16;
+pub(crate) const BREAK_SECS: u64 = 10;
+pub(crate) const RECOVERY_SECS: u64 = 60;
+
+/// 当前比赛及已结算积分。盘号从 1 开始，圈风从 0 开始。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Competition {
+    pub id: String,
+    pub ranked: bool,
+    pub players: [i64; 4],
+    pub hand: u8,
+    totals: [i32; 4],
+    pub settled: bool,
+}
+
+impl Competition {
+    pub fn new(players: [i64; 4], ranked: bool) -> Self {
+        Self {
+            id: format!("{:032x}", rand::random::<u128>()),
+            ranked,
+            players,
+            hand: 1,
+            totals: [0; 4],
+            settled: false,
+        }
+    }
+
+    pub fn wind(&self) -> u8 {
+        (self.hand - 1) / 4
+    }
+
+    fn order(&self) -> [usize; 4] {
+        let mut order = OPENING[usize::from(self.wind())];
+        order.rotate_left(usize::from((self.hand - 1) % 4));
+        order
+    }
+
+    pub fn seats(&self) -> [i64; 4] {
+        self.order().map(|i| self.players[i])
+    }
+
+    pub fn complete(&self) -> bool {
+        self.hand == HANDS && self.settled
+    }
+
+    pub fn advance(&mut self) -> bool {
+        if !self.settled || self.complete() {
+            return false;
+        }
+        self.hand += 1;
+        self.settled = false;
+        true
+    }
+
+    pub fn settle(&mut self, scores: [i32; 4]) -> bool {
+        if self.settled {
+            return false;
+        }
+        for (seat, player) in self.order().into_iter().enumerate() {
+            self.totals[player] += scores[seat];
+        }
+        self.settled = true;
+        true
+    }
+
+    /// 以十二分之一分为单位，二、三、四人并列都能精确均分。
+    pub fn view(&self) -> CompetitionView {
+        let scores = self.order().map(|i| self.totals[i]);
+        let ranks = scores.map(|points| 1 + scores.iter().filter(|&&v| v > points).count() as u32);
+        let standard = if self.complete() {
+            ranks
+                .map(|rank| {
+                    let count = ranks.iter().filter(|&&r| r == rank).count();
+                    let start = rank as usize - 1;
+                    [48, 24, 12, 0][start..start + count].iter().sum::<u32>() / count as u32
+                })
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        CompetitionView {
+            id: self.id.clone(),
+            ranked: self.ranked,
+            hand: u32::from(self.hand),
+            players: self.seats().to_vec(),
+            totals: scores.to_vec(),
+            ranks: ranks.to_vec(),
+            complete: self.complete(),
+            standard_twelfths: standard,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn each_player_deals_once_per_wind_and_keeps_own_score() {
+        let mut c = Competition::new([11, 12, 13, 14], true);
+        let mut dealers = Vec::new();
+        for n in 1..=16 {
+            assert_eq!(c.wind(), (n - 1) / 4);
+            assert!(!c.advance());
+            let seats = c.seats();
+            dealers.push(seats[0]);
+            let scores = seats.map(|uid| if uid == 11 { 3 } else { -1 });
+            assert!(c.settle(scores));
+            assert!(!c.settle(scores));
+            let v = c.view();
+            assert_eq!(v.totals, scores.map(|x| x * i32::from(n)));
+            assert_eq!(v.complete, n == 16);
+            assert_eq!(c.advance(), n < 16);
+        }
+        assert_eq!(
+            dealers,
+            [
+                11, 12, 13, 14, 12, 11, 14, 13, 13, 14, 12, 11, 14, 13, 11, 12
+            ]
+        );
+        assert_eq!(c.view().standard_twelfths.iter().sum::<u32>(), 84);
+    }
+
+    #[test]
+    fn tied_positions_share_points_without_rounding() {
+        for (scores, ranks, points) in [
+            ([3, 1, -1, -3], [1, 2, 3, 4], [48, 24, 12, 0]),
+            ([2, 2, -2, -2], [1, 1, 3, 3], [36, 36, 6, 6]),
+            ([1, 1, 1, -3], [1, 1, 1, 4], [28, 28, 28, 0]),
+            ([0; 4], [1; 4], [21; 4]),
+        ] {
+            let mut c = Competition::new([1, 2, 3, 4], true);
+            c.hand = 16;
+            assert!(c.view().standard_twelfths.is_empty());
+            c.settle(scores);
+            let v = c.view();
+            assert_eq!(v.ranks, ranks);
+            assert_eq!(v.standard_twelfths, points);
+        }
+    }
+}

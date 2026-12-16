@@ -1,5 +1,11 @@
 //! PostgreSQL 账号、好友、战绩与玩家视角回放。
-use crate::proto::{FriendItem, S2cFriendSync};
+use crate::{
+    config::Policy,
+    proto::{FriendItem, S2cFriendSync},
+};
+mod archive;
+mod journal;
+pub(crate) mod moderation;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +23,8 @@ pub enum StoreError {
     Duplicate,
     #[error("auth failed")]
     Auth,
+    #[error("account suspended")]
+    Banned,
     #[error("invalid friend request")]
     InvalidRequest,
     #[error("database unavailable")]
@@ -30,7 +38,21 @@ pub enum StoreError {
 pub struct Store {
     pool: PgPool,
     password_slots: Arc<Semaphore>,
+    policy: Policy,
+    room_generation: i64,
 }
+
+/// 注册 WebSocket 时短暂持有会话行的共享锁，防止封禁恰好发生在鉴权与上线之间。
+pub(crate) enum SessionGuard {
+    Locked {
+        _tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    },
+    #[cfg(test)]
+    Test,
+}
+const RESOLVE_SESSION: &str = "SELECT uid,name FROM sessions JOIN accounts USING(uid)
+    WHERE token_hash=$1 AND expires_at>now()
+    AND NOT EXISTS(SELECT 1 FROM bans b WHERE b.uid=sessions.uid AND b.until_at>now())";
 /// 一条可直接交给原客户端解码的 Protobuf 消息，时间相对开局。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplayFrame {
@@ -59,6 +81,16 @@ pub struct MatchSummary {
     pub fan: i32,
     pub seat: i16,
     pub score: i32,
+    pub favorite: bool,
+    pub has_share: bool,
+    pub shared: bool,
+    pub can_share: bool,
+    pub competition_id: Option<String>,
+    pub hand: Option<i16>,
+    pub ranked: bool,
+    pub total: Option<i32>,
+    pub placement: Option<i16>,
+    pub standard_twelfths: Option<i32>,
 }
 
 fn token_hash(token: &str) -> Vec<u8> {
@@ -87,7 +119,13 @@ impl Store {
         Ok(Self {
             pool,
             password_slots: Arc::new(Semaphore::new(8)),
+            policy: Policy::default(),
+            room_generation: 0,
         })
+    }
+    pub(crate) fn with_policy(mut self, policy: Policy) -> Self {
+        self.policy = policy;
+        self
     }
     async fn password_work<T: Send + 'static>(
         &self,
@@ -138,9 +176,24 @@ impl Store {
         }
         let bytes: [u8; 32] = rand::rng().random();
         let token = bytes.iter().map(|v| format!("{v:02x}")).collect::<String>();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT uid FROM accounts WHERE uid=$1 FOR UPDATE")
+            .bind(uid)
+            .execute(&mut *tx)
+            .await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM bans WHERE uid=$1 AND until_at>now())",
+        )
+        .bind(uid)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::Banned);
+        }
         sqlx::query("INSERT INTO sessions(uid,token_hash,expires_at) VALUES($1,$2,now()+interval '72 hours')
             ON CONFLICT(uid) DO UPDATE SET token_hash=excluded.token_hash, expires_at=excluded.expires_at")
-            .bind(uid).bind(token_hash(&token)).execute(&self.pool).await?;
+            .bind(uid).bind(token_hash(&token)).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok((uid, token))
     }
     /// 验证登录令牌及其有效期，返回连接应绑定的身份。
@@ -148,8 +201,27 @@ impl Store {
         if token.len() != 64 {
             return Err(StoreError::Auth);
         }
-        sqlx::query_as("SELECT uid,name FROM sessions JOIN accounts USING(uid) WHERE token_hash=$1 AND expires_at>now()")
-            .bind(token_hash(token)).fetch_optional(&self.pool).await?.ok_or(StoreError::Auth)
+        sqlx::query_as(RESOLVE_SESSION)
+            .bind(token_hash(token))
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::Auth)
+    }
+    pub(crate) async fn claim_session(
+        &self,
+        token: &str,
+    ) -> Result<(i64, String, SessionGuard), StoreError> {
+        if token.len() != 64 {
+            return Err(StoreError::Auth);
+        }
+        let mut tx = self.pool.begin().await?;
+        let query = format!("{RESOLVE_SESSION} FOR SHARE OF sessions");
+        let (uid, name) = sqlx::query_as(&query)
+            .bind(token_hash(token))
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::Auth)?;
+        Ok((uid, name, SessionGuard::Locked { _tx: tx }))
     }
     /// 按无向关系查询两个账号是否为好友。
     pub async fn are_friends(&self, a: i64, b: i64) -> Result<bool, StoreError> {
@@ -249,6 +321,13 @@ impl Store {
     /// 在同一事务中写入结算和四份回放，允许按对局编号重试。
     pub async fn save_match(&self, m: &MatchRecord) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
+        Self::insert_match(&mut tx, m).await?;
+        tx.commit().await
+    }
+    async fn insert_match(
+        tx: &mut sqlx::PgConnection,
+        m: &MatchRecord,
+    ) -> Result<bool, sqlx::Error> {
         let inserted=sqlx::query("INSERT INTO matches(match_id,room_id,hu_kind,fan) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
             .bind(&m.id).bind(&m.room).bind(m.hu_kind).bind(m.fan).execute(&mut *tx).await?.rows_affected();
         if inserted != 0 {
@@ -258,26 +337,11 @@ impl Store {
                     .bind(sqlx::types::Json(&m.frames[seat])).execute(&mut *tx).await?;
             }
         }
-        tx.commit().await
+        Ok(inserted != 0)
     }
     /// 读取该账号最近一百局的座位和得分。
     pub async fn history(&self, uid: i64) -> Result<Vec<MatchSummary>, sqlx::Error> {
-        let rows:Vec<(String,String,i32,i32,i16,i32)>=sqlx::query_as("SELECT match_id,room_id,hu_kind,fan,seat,score
-            FROM matches JOIN match_seats USING(match_id) WHERE uid=$1 ORDER BY finished_at DESC,match_id LIMIT 100")
-            .bind(uid).fetch_all(&self.pool).await?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(match_id, room_id, hu_kind, fan, seat, score)| MatchSummary {
-                    match_id,
-                    room_id,
-                    hu_kind,
-                    fan,
-                    seat,
-                    score,
-                },
-            )
-            .collect())
+        self.archive(uid, false, None).await
     }
     /// 按对局和账号读取该玩家视角的完整消息序列。
     pub async fn replay(

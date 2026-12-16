@@ -1,26 +1,26 @@
 //! 服务器装配、认证 HTTP 接口、管理端和本人战绩查询。
+mod operations;
 use super::session;
 use crate::{
     config::Config,
     lobby::Lobby,
     proto::Code,
-    storage::{MatchRecord, Store, StoreError},
+    room::actor::Backend,
+    storage::{Store, StoreError},
 };
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State, WebSocketUpgrade},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use operations::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
-use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, mpsc},
-};
+use tokio::{net::TcpListener, sync::Semaphore};
 
 #[derive(Clone)]
 pub(super) struct Server {
@@ -30,17 +30,7 @@ pub(super) struct Server {
     gm_token: Arc<str>,
 }
 
-async fn persist(store: Store, mut jobs: mpsc::Receiver<MatchRecord>) {
-    while let Some(record) = jobs.recv().await {
-        let mut backoff = Duration::from_millis(100);
-        while let Err(e) = store.save_match(&record).await {
-            tracing::error!(room_id=%record.room, match_id=%record.id, retry_ms=backoff.as_millis() as u64, error=%e, "retrying match transaction");
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(10));
-        }
-    }
-}
-/// 运行 HTTP 和二进制 WebSocket 服务，停机时排空已结算对局的持久化队列。
+/// 恢复活动牌局后接入玩家，退出前等待各房间最后一笔事务完成。
 pub async fn serve(
     listener: TcpListener,
     store: Store,
@@ -48,9 +38,10 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     cfg.validate()?;
-    let (writer, jobs) = mpsc::channel(cfg.max_rooms);
-    let storage_task = tokio::spawn(persist(store.clone(), jobs));
-    let lobby = Lobby::new(writer, cfg.max_rooms);
+    let mut store = store.with_policy(cfg.policy);
+    let mut lease = store.acquire_rooms().await?;
+    let lobby = Lobby::new(Backend::Postgres(store.clone()), cfg.max_rooms);
+    lobby.restore(&store).await?;
     let state = Server {
         store,
         lobby: lobby.clone(),
@@ -63,6 +54,11 @@ pub async fn serve(
         .route("/v1/login", post(login))
         .route("/ws", get(websocket))
         .route("/v1/matches", get(history))
+        .route("/v1/rankings", get(rankings))
+        .route("/v1/reports", post(report))
+        .route("/v1/shares", post(share))
+        .route("/v1/shares/open", post(open_share))
+        .route("/v1/favorites", get(favorites).post(favorite))
         .route("/v1/replays/{id}", get(replay));
     if !state.gm_token.is_empty() {
         app = app
@@ -76,21 +72,41 @@ pub async fn serve(
                 }),
             )
             .route("/gm/api/rooms", get(gm_rooms))
+            .route("/gm/api/reviews", get(reviews))
+            .route("/gm/api/decision", post(decision))
             .route("/gm/api/addbot", post(add_bots));
     }
     let app = app.layer(DefaultBodyLimit::max(4096)).with_state(state);
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            lobby.close().await;
-        })
-        .await;
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _=&mut shutdown=>break,
+                _=tokio::time::sleep(Duration::from_secs(5))=>{
+                    if !matches!(tokio::time::timeout(Duration::from_secs(5),sqlx::Connection::ping(&mut lease)).await,Ok(Ok(()))){
+                        tracing::error!("database ownership connection lost, stopping server");
+                        break;
+                    }
+                }
+            }
+        }
+        lobby.close().await;
+    })
+    .await;
     result?;
-    storage_task.await?;
+
     Ok(())
 }
 
-async fn websocket(State(s): State<Server>, ws: WebSocketUpgrade) -> Response {
+async fn websocket(
+    State(s): State<Server>,
+    ConnectInfo(address): ConnectInfo<std::net::SocketAddr>,
+    ws: WebSocketUpgrade,
+) -> Response {
     let Ok(slot) = s.slots.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -98,7 +114,7 @@ async fn websocket(State(s): State<Server>, ws: WebSocketUpgrade) -> Response {
         .max_frame_size(65536)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            session::run(socket, s).await;
+            session::run(socket, s, address.ip()).await;
         })
 }
 
@@ -130,6 +146,7 @@ async fn login(State(s): State<Server>, body: Bytes) -> Response {
     match s.store.login(c.user, c.pass).await {
         Ok((uid, token)) => Json(json!({"uid":uid,"token":token})).into_response(),
         Err(StoreError::Auth) => failure(StatusCode::UNAUTHORIZED, "auth failed"),
+        Err(StoreError::Banned) => failure(StatusCode::FORBIDDEN, "account suspended"),
         Err(e) => internal(e),
     }
 }
@@ -182,7 +199,8 @@ async fn replay(
     if query.seat.is_some_and(|seat| seat >= 4) {
         return failure(StatusCode::BAD_REQUEST, "invalid seat");
     }
-    match s.store.replay_for_seat(uid, &id, query.seat).await {
+    let code = h.get("X-Replay-Code").and_then(|v| v.to_str().ok());
+    match s.store.read_archive(uid, &id, query.seat, code).await {
         Ok(Some(frames)) => {
             ([("Cache-Control", "private, no-store")], Json(frames)).into_response()
         }
@@ -225,7 +243,14 @@ async fn add_bots(
     if id.len() != 6 || !id.bytes().all(|b| b.is_ascii_digit()) {
         return failure(StatusCode::BAD_REQUEST, "bad room_id");
     }
-    match s.lobby.add_bots(id).await {
+    let level = match data.get("bot_level") {
+        None => 2,
+        Some(v) => match v.as_u64() {
+            Some(n @ 1..=3) => n as u32,
+            _ => return failure(StatusCode::BAD_REQUEST, "invalid bot level"),
+        },
+    };
+    match s.lobby.add_bots(id, level).await {
         Ok(room) => Json(room).into_response(),
         Err(Code::NotFound) => failure(StatusCode::NOT_FOUND, "not found"),
         Err(Code::RoomFull) => failure(StatusCode::CONFLICT, "room full"),

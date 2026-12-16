@@ -59,6 +59,8 @@ pub struct HandContext<'a> {
     pub melds: &'a [Meld],
     pub flowers: &'a [Tile],
     pub seat: u8,
+    /// 圈风与门风分别传入，均以东南西北对应 0 到 3。
+    pub prevailing: u8,
     pub self_draw: bool,
     pub fourth_tile: bool,
     pub last_wall_tile: bool,
@@ -108,6 +110,7 @@ impl HandContext<'_> {
         if self.melds.len() > 4
             || self.standing.len() + self.melds.len() * 3 != 13
             || self.seat > 3
+            || self.prevailing > 3
             || win.is_some_and(Tile::is_flower)
             || self.flowers.len() > 8
         {
@@ -138,7 +141,7 @@ impl HandContext<'_> {
             meld_count: self.melds.len() as u8,
             last: win.map_or(0, Tile::id),
             flowers,
-            prevailing: 28,
+            prevailing: 28 + self.prevailing,
             seat_wind: 28 + self.seat,
             self_draw: self.self_draw.into(),
             fourth_tile: self.fourth_tile.into(),
@@ -243,11 +246,26 @@ mod tests {
             melds,
             flowers: &[],
             seat: 0,
+            prevailing: 0,
             self_draw: false,
             fourth_tile: false,
             last_wall_tile: false,
             kong: false,
         }
+    }
+    #[test]
+    fn south_round_scores_south_pung_independently_of_seat() {
+        let h = [29, 29, 29, 1, 2, 3, 10, 11, 12, 23, 24, 25, 7].map(tile);
+        let mut ctx = context(&h, &[]);
+        let east = ctx.score(tile(7)).unwrap();
+        ctx.prevailing = 1;
+        let south = ctx.score(tile(7)).unwrap();
+        assert!(!east.fans.iter().any(|fan| fan.id == 60));
+        assert!(south.fans.iter().any(|fan| fan.id == 60 && fan.score == 2));
+        assert!(!south.fans.iter().any(|fan| fan.id == 61));
+        assert!(south.total > east.total);
+        ctx.prevailing = 4;
+        assert!(matches!(ctx.score(tile(7)), Err(RuleError::InvalidHand)));
     }
     #[test]
     fn reproduces_legacy_18_fan() {

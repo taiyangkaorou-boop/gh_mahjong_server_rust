@@ -1,20 +1,27 @@
-//! 单房间任务，串行处理成员、动作和到期事件。
-use super::state_machine::{Game, SeatFrame};
+//! 单房间任务串行处理成员、动作、持久化确认和到期事件。
+use super::{
+    competition::{BREAK_SECS, Competition, RECOVERY_SECS},
+    round::{Header, Move, Round},
+    state_machine::{Game, GameError, SeatFrame},
+    timer::millis,
+};
 use crate::{
     network::peer::Peer,
     proto::*,
-    storage::{MatchRecord, ReplayFrame},
+    storage::{MatchRecord, Store},
+    tile::Tile,
 };
 use prost::Message;
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
 pub(crate) enum Command {
-    Join(Peer),
+    Join(Peer, bool),
     Sit(u32),
     Ready(bool),
     Kick(i64),
@@ -23,10 +30,11 @@ pub(crate) enum Command {
     Offline,
     Online(Peer),
     Action(C2sAction),
-    Snapshot(u32),
+    Snapshot(u32, bool),
     Invite(Peer),
     Match([Peer; 4]),
-    Practice,
+    Practice(u32),
+    Chat { room_only: bool, text: Vec<u8> },
 }
 pub(crate) struct Update {
     pub removed: Vec<i64>,
@@ -47,9 +55,10 @@ enum Request {
         reply: oneshot::Sender<Result<Update, Code>>,
     },
     Admin {
-        fill: bool,
+        fill: Option<u32>,
         reply: oneshot::Sender<Result<RoomView, Code>>,
     },
+    Stop(oneshot::Sender<()>),
 }
 #[derive(serde::Serialize)]
 pub(crate) struct RoomView {
@@ -58,6 +67,11 @@ pub(crate) struct RoomView {
     phase: u32,
     seats: Vec<SeatView>,
     added: usize,
+    sixteen: bool,
+    ranked: bool,
+    hand: u8,
+    bot_level: u32,
+    recovery_ms: u32,
 }
 #[derive(serde::Serialize)]
 struct SeatView {
@@ -66,149 +80,314 @@ struct SeatView {
     name: String,
     ready: bool,
     bot: bool,
+    online: bool,
 }
+
+/// 正式服务没有关闭持久化的开关，隔离测试无需数据库。
 #[derive(Clone)]
-pub(crate) struct RoomHandle(mpsc::Sender<Request>);
+pub(crate) enum Backend {
+    Postgres(Store),
+    #[cfg(test)]
+    Memory,
+}
+impl Backend {
+    pub(crate) fn store(&self) -> Option<&Store> {
+        match self {
+            Self::Postgres(store) => Some(store),
+            #[cfg(test)]
+            Self::Memory => None,
+        }
+    }
+}
+
+// 同桌必须按顺序确认写入；其他房间仍独立推进。所有重试都沿用原始盘号和步骤号。
+async fn durable<F, Fut>(room: &str, id: &str, mut write: F) -> Result<(), Code>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), sqlx::Error>>,
+{
+    let mut backoff = Duration::from_millis(100);
+    loop {
+        match write().await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                error!(room_id=room,match_id=id,error=%err,"game persistence failed");
+                if matches!(err, sqlx::Error::Protocol(_)) {
+                    return Err(Code::BadState);
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(10));
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RoomHandle {
+    sender: mpsc::Sender<Request>,
+    task: tokio::task::AbortHandle,
+}
+
+/// 所有牌局校验、重放完毕后才共同开始等待重连，避免靠前的房间先耗尽等待时间。
+pub(crate) struct RestoredRoom(Room);
+impl RestoredRoom {
+    pub fn launch(mut self, now: Instant) -> RoomHandle {
+        self.0.paused = Some(now);
+        if let Some(round) = &mut self.0.game {
+            round.resume(now);
+        }
+        RoomHandle::launch(self.0)
+    }
+}
+
 impl RoomHandle {
     pub fn spawn(
         id: String,
         owner: Peer,
         free: Duration,
         reserve: Duration,
-        writer: mpsc::Sender<MatchRecord>,
+        sixteen: bool,
+        backend: Backend,
     ) -> Self {
-        let (tx, rx) = mpsc::channel(256);
-        let mut room = Room {
+        Self::launch(Room {
             id,
             owner: owner.uid(),
             members: HashMap::from([(owner.uid(), owner)]),
+            names: HashMap::new(),
             offline: HashSet::new(),
             seats: [0; 4],
             ready: [false; 4],
             game: None,
             practice_test: false,
+            bot_level: 0,
             free,
             reserve,
-            writer,
+            sixteen,
+            competition: None,
+            between: None,
+            paused: None,
+            backend,
+        })
+    }
+    pub fn restore(backend: Backend, h: Header, moves: &[Move]) -> Result<RestoredRoom, GameError> {
+        let now = Instant::now();
+        let result = h.intermission()?;
+        let game = if result.is_none() {
+            Some(Round::restore(&h, moves, now)?)
+        } else {
+            None
         };
-        tokio::spawn(async move {
+        Ok(RestoredRoom(Room {
+            id: h.room,
+            owner: h.owner,
+            members: HashMap::new(),
+            names: h.seats.into_iter().zip(h.names).collect(),
+            offline: h.seats.into_iter().filter(|&u| u > 0).collect(),
+            seats: h.seats,
+            ready: [true; 4],
+            game,
+            practice_test: h.practice_test,
+            bot_level: h.bot_level,
+            free: Duration::from_secs(h.free_secs),
+            reserve: Duration::from_secs(h.reserve_secs),
+            sixteen: h.competition.is_some(),
+            competition: h.competition,
+            between: result.map(|r| (now, r)),
+            paused: None,
+            backend,
+        }))
+    }
+    fn launch(mut room: Room) -> Self {
+        let (sender, rx) = mpsc::channel(256);
+        let task = tokio::spawn(async move {
             room.run(rx).await;
-        });
-        Self(tx)
+        })
+        .abort_handle();
+        Self { sender, task }
     }
     pub async fn request(&self, peer: Peer, cmd: Command) -> Result<Update, Code> {
+        self.enqueue(peer, cmd)
+            .await?
+            .await
+            .map_err(|_| Code::NotFound)?
+    }
+    /// 大厅只在提交成员变更的顺序时持锁，收到回执前就应释放大厅锁。
+    pub async fn enqueue(
+        &self,
+        peer: Peer,
+        cmd: Command,
+    ) -> Result<oneshot::Receiver<Result<Update, Code>>, Code> {
         let (reply, rx) = oneshot::channel();
-        self.0
+        self.sender
             .send(Request::Player { peer, cmd, reply })
             .await
             .map_err(|_| Code::NotFound)?;
-        rx.await.map_err(|_| Code::NotFound)?
+        Ok(rx)
+    }
+    pub fn same(&self, other: &Self) -> bool {
+        self.sender.same_channel(&other.sender)
     }
     pub fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.sender.is_closed()
     }
-    pub async fn admin(&self, fill: bool) -> Result<RoomView, Code> {
+    pub async fn admin(&self, fill: Option<u32>) -> Result<RoomView, Code> {
         let (reply, rx) = oneshot::channel();
-        self.0
+        self.sender
             .send(Request::Admin { fill, reply })
             .await
             .map_err(|_| Code::NotFound)?;
         rx.await.map_err(|_| Code::NotFound)?
     }
+    pub async fn stop(&self) {
+        self.stop_within(Duration::from_secs(5)).await;
+    }
+    async fn stop_within(&self, wait: Duration) {
+        let graceful = async {
+            let (reply, rx) = oneshot::channel();
+            if self.sender.send(Request::Stop(reply)).await.is_ok() {
+                let _ = rx.await;
+            }
+        };
+        // 数据库断开时，重试写入不能无限阻止停机。未确认的步骤由下一进程按持久化结果恢复。
+        if tokio::time::timeout(wait, graceful).await.is_err() {
+            tracing::warn!("room shutdown timed out, cancelling pending work");
+            self.task.abort();
+            self.sender.closed().await;
+        }
+    }
 }
-struct Round {
-    game: Game,
-    started: Instant,
-    id: String,
-    frames: [Vec<ReplayFrame>; 4],
-    slot: mpsc::OwnedPermit<MatchRecord>,
-}
+
 struct Room {
     id: String,
     owner: i64,
     members: HashMap<i64, Peer>,
+    names: HashMap<i64, String>,
     offline: HashSet<i64>,
     seats: [i64; 4],
     ready: [bool; 4],
     game: Option<Round>,
     practice_test: bool,
+    bot_level: u32,
     free: Duration,
     reserve: Duration,
-    writer: mpsc::Sender<MatchRecord>,
+    sixteen: bool,
+    competition: Option<Competition>,
+    between: Option<(Instant, S2cSettle)>,
+    paused: Option<Instant>,
+    backend: Backend,
 }
+
 impl Room {
+    fn locked(&self) -> bool {
+        self.game.is_some() || self.between.is_some()
+    }
+    fn ranked(&self) -> bool {
+        self.competition
+            .as_ref()
+            .is_some_and(|c| c.ranked && !c.complete())
+    }
+    fn wakeup(&self, now: Instant) -> Option<Instant> {
+        if let Some(start) = self.paused {
+            return Some(start + Duration::from_secs(RECOVERY_SECS));
+        }
+        if let Some((end, _)) = &self.between {
+            return Some(*end);
+        }
+        let auto = self.seats.map(|uid| uid < 0 || self.offline.contains(&uid));
+        self.game.as_ref()?.wakeup(auto, now)
+    }
     async fn run(&mut self, mut rx: mpsc::Receiver<Request>) {
         loop {
-            let now = Instant::now();
-            let auto = self.seats.map(|uid| uid < 0 || self.offline.contains(&uid));
-            let next = self
-                .game
-                .as_ref()
-                .and_then(|r| r.game.next_wakeup(auto, now));
-            let request = if let Some(deadline) = next {
+            let request = if let Some(deadline) = self.wakeup(Instant::now()) {
                 tokio::select! {
                     biased;
-                    _ = tokio::time::sleep_until(deadline.into()) => {
-                        if let Err(e) = self.advance_timer(Instant::now()) {
-                            error!(room_id = %self.id, match_id = self.game.as_ref().map(|r| r.id.as_str()), error = %e, "room timer failed");
+                    _=tokio::time::sleep_until(deadline.into())=>{
+                        if let Err(e)=self.advance_timer(Instant::now()).await{
+                            error!(room_id=%self.id,error=?e,"room timer failed");
                             return;
                         }
-                        if self.abandoned() { return; }
+                        if self.abandoned(){return;}
                         continue;
                     },
-                    request = rx.recv() => request,
+                    msg=rx.recv()=>msg,
                 }
             } else {
                 rx.recv().await
             };
-            let (peer, cmd, reply) = match request {
+            match request {
                 Some(Request::Admin { fill, reply }) => {
                     let _ = reply.send(self.admin(fill));
-                    continue;
                 }
-                Some(Request::Player { peer, cmd, reply }) => (peer, cmd, reply),
+                Some(Request::Player { peer, cmd, reply }) => {
+                    let result = self.handle(peer, cmd).await;
+                    let close = result.as_ref().is_ok_and(|u| u.closed);
+                    let _ = reply.send(result);
+                    if close || self.abandoned() {
+                        break;
+                    }
+                }
+                Some(Request::Stop(done)) => {
+                    let _ = done.send(());
+                    break;
+                }
                 None => break,
-            };
-            let result = self.handle(peer, cmd);
-            let close = result.as_ref().is_ok_and(|u| u.closed);
-            let _ = reply.send(result);
-            if close || self.abandoned() {
-                break;
             }
         }
     }
-    fn advance_timer(&mut self, now: Instant) -> Result<(), super::state_machine::GameError> {
-        use super::state_machine::GameError;
-        let round = self.game.as_mut().ok_or(GameError::BadAction)?;
-        let bot = (0..4).find(|&s| self.seats[s] < 0 && round.game.awaiting(s));
-        let frames = if let Some(seat) = bot {
-            let view = round.game.snapshot(seat, now)?;
-            let action = if self.practice_test {
-                super::bot::practice_action(&view)
+    fn resume(&mut self, now: Instant) {
+        self.paused = None;
+        if let Some(r) = &mut self.game {
+            r.resume(now);
+        }
+        if let Some((end, _)) = &mut self.between {
+            *end = now + Duration::from_secs(BREAK_SECS);
+        }
+        self.broadcast();
+    }
+    async fn advance_timer(&mut self, now: Instant) -> Result<(), Code> {
+        if self.paused.is_some() {
+            self.resume(now);
+            return Ok(());
+        }
+        if self.between.is_some() {
+            return self.start(false).await;
+        }
+        let r = self.game.as_ref().ok_or(Code::BadState)?;
+        let time = r.time(now);
+        let (seat, action) =
+            if let Some(s) = (0..4).find(|&i| self.seats[i] < 0 && r.game.awaiting(i)) {
+                let view = r.game.snapshot(s, time).map_err(|_| Code::BadState)?;
+                let a = super::bot::choose(&view, self.bot_level)
+                    .map_err(|_| Code::BadState)?
+                    .ok_or(Code::BadState)?;
+                (s, a)
             } else {
-                super::bot::decide(&view)?
-            }
-            .ok_or(GameError::BadAction)?;
-            round.game.apply(seat, action, now)?
-        } else {
-            round
-                .game
-                .tick(self.seats.map(|uid| self.offline.contains(&uid)), now)?
-        };
-        self.emit(frames, now);
-        Ok(())
+                let Some(a) = r
+                    .game
+                    .automatic_action(self.seats.map(|uid| self.offline.contains(&uid)), time)
+                    .map_err(|_| Code::BadState)?
+                else {
+                    return Ok(());
+                };
+                a
+            };
+        self.play(seat, action, now).await
     }
     fn abandoned(&self) -> bool {
-        self.game.is_none() && self.members.keys().all(|uid| self.offline.contains(uid))
+        !self.locked() && self.members.keys().all(|u| self.offline.contains(u))
     }
-    fn admin(&mut self, fill: bool) -> Result<RoomView, Code> {
+    fn admin(&mut self, fill: Option<u32>) -> Result<RoomView, Code> {
         let mut added = 0;
-        if fill {
+        if let Some(level) = fill {
             self.waiting()?;
+            if self.sixteen || !(1..=3).contains(&level) {
+                return Err(Code::BadState);
+            }
             added = self.fill_empty_seats()?;
             if added == 0 {
                 return Err(Code::RoomFull);
             }
+            self.bot_level = level;
             self.broadcast();
         }
         let st = self.state(String::new());
@@ -217,6 +396,11 @@ impl Room {
             owner: st.owner,
             phase: st.phase,
             added,
+            sixteen: self.sixteen,
+            ranked: self.ranked(),
+            hand: self.competition.as_ref().map_or(0, |c| c.hand),
+            bot_level: self.bot_level,
+            recovery_ms: st.recovery_ms,
             seats: st
                 .seats
                 .into_iter()
@@ -227,6 +411,7 @@ impl Room {
                     name: p.name,
                     ready: p.ready,
                     bot: p.uid < 0,
+                    online: p.online,
                 })
                 .collect(),
         })
@@ -243,6 +428,22 @@ impl Room {
         }
         Ok(added)
     }
+    fn name(&self, uid: i64) -> String {
+        self.members
+            .get(&uid)
+            .map(|p| p.name().to_owned())
+            .or_else(|| self.names.get(&uid).cloned())
+            .unwrap_or_default()
+    }
+    fn recovery_ms(&self) -> u32 {
+        self.paused.map_or(0, |start| {
+            millis(
+                (start + Duration::from_secs(RECOVERY_SECS))
+                    .saturating_duration_since(Instant::now()),
+            )
+            .max(1)
+        })
+    }
     fn state(&self, hint: String) -> S2cRoomState {
         S2cRoomState {
             room_id: self.id.clone(),
@@ -257,9 +458,7 @@ impl Room {
                     name: if uid < 0 {
                         format!("电脑{}", s + 1)
                     } else {
-                        self.members
-                            .get(&uid)
-                            .map_or(String::new(), |p| p.name().to_owned())
+                        self.name(uid)
                     },
                     ready: self.ready[s],
                     online: uid != 0 && !self.offline.contains(&uid),
@@ -269,13 +468,33 @@ impl Room {
             practice_test: self.practice_test,
             turn_sec: self.free.as_secs() as u32,
             extra_sec: self.reserve.as_secs() as u32,
+            sixteen: self.sixteen,
+            competition: self.competition.as_ref().map(Competition::view),
+            bot_level: self.bot_level,
+            recovery_ms: self.recovery_ms(),
+            next_hand_ms: if self.paused.is_some() {
+                0
+            } else {
+                self.between.as_ref().map_or(0, |(end, _)| {
+                    millis(end.saturating_duration_since(Instant::now())).max(1)
+                })
+            },
+        }
+    }
+    fn all(&self, env: Envelope) {
+        for p in self.members.values() {
+            if !self.offline.contains(&p.uid()) {
+                p.send(env.clone());
+            }
         }
     }
     fn broadcast(&self) {
-        let env = Envelope::with_body(0, Cmd::S2cRoomState, Code::Ok, &self.state(String::new()));
-        for peer in self.members.values() {
-            peer.send(env.clone());
-        }
+        self.all(Envelope::with_body(
+            0,
+            Cmd::S2cRoomState,
+            Code::Ok,
+            &self.state(String::new()),
+        ));
     }
     fn seat(&self, uid: i64) -> Result<usize, Code> {
         self.seats
@@ -284,7 +503,7 @@ impl Room {
             .ok_or(Code::PermDenied)
     }
     fn waiting(&self) -> Result<(), Code> {
-        if self.game.is_some() {
+        if self.locked() {
             Err(Code::BadState)
         } else {
             Ok(())
@@ -297,90 +516,207 @@ impl Room {
             Err(Code::PermDenied)
         }
     }
-    fn start(&mut self, announce_matched_room: bool) -> Result<(), Code> {
-        self.waiting()?;
-        if self.seats.contains(&0) || self.ready.contains(&false) {
+    fn header(&self, id: String, seats: [i64; 4], competition: Option<Competition>) -> Header {
+        Header {
+            version: 1,
+            room: self.id.clone(),
+            owner: self.owner,
+            seats,
+            names: seats.map(|uid| self.name(uid)),
+            free_secs: self.free.as_secs(),
+            reserve_secs: self.reserve.as_secs(),
+            practice_test: self.practice_test,
+            bot_level: self.bot_level,
+            competition,
+            id,
+            wall: vec![],
+            result: vec![],
+        }
+    }
+    async fn start(&mut self, matched: bool) -> Result<(), Code> {
+        if self.game.is_some()
+            || self.seats.contains(&0)
+            || self.ready.contains(&false)
+            || self.sixteen
+                && (self.seats.iter().any(|&u| u < 0) || !self.seats.contains(&self.owner))
+        {
             return Err(Code::BadState);
         }
-        // 在发牌前预留落库位置，结算时无需等待数据库或丢弃结果。
-        let slot = self
-            .writer
-            .clone()
-            .try_reserve_owned()
-            .map_err(|_| Code::BadState)?;
-        let now = Instant::now();
-        let (game, frames) = Game::deal(
-            Game::shuffled_wall(&mut rand::rng()),
-            now,
-            self.free,
-            self.reserve,
-        )
-        .map_err(|_| Code::BadState)?;
-        let round = Round {
-            game,
-            started: now,
-            id: format!("{:032x}", rand::random::<u128>()),
-            frames: Default::default(),
-            slot,
+        let previous = self.between.as_ref().map(|(_, s)| s.match_id.as_str());
+        let competition = if previous.is_some() {
+            let mut c = self.competition.clone().ok_or(Code::BadState)?;
+            if !c.advance() {
+                return Err(Code::BadState);
+            }
+            Some(c)
+        } else {
+            self.sixteen.then(|| Competition::new(self.seats, matched))
         };
-        if announce_matched_room {
-            self.broadcast();
+        let seats = competition.as_ref().map_or(self.seats, Competition::seats);
+        let mut h = self.header(
+            format!("{:032x}", rand::random::<u128>()),
+            seats,
+            competition,
+        );
+        h.wall = Game::shuffled_wall(&mut rand::rng())
+            .into_iter()
+            .map(Tile::wire)
+            .collect();
+        let (mut round, frames) = Round::open(&h, Instant::now()).map_err(|_| Code::BadState)?;
+        if let Some(db) = self.backend.store() {
+            let ips = seats.map(|uid| self.members.get(&uid).and_then(Peer::ip));
+            durable(&self.id, &h.id, || db.start_hand(&h, previous, ips)).await?;
         }
-        tracing::info!(room_id = %self.id, match_id = %round.id, players = ?self.seats, "game started");
+        self.seats = seats;
+        self.competition = h.competition;
+        self.between = None;
+        round.resume(Instant::now());
+        tracing::info!(room_id=%self.id,match_id=%round.id,players=?seats,ranked=self.ranked(),"game started");
         self.game = Some(round);
-        self.emit(frames, now);
+        self.broadcast();
+        self.send_frames(frames);
         Ok(())
     }
-    fn emit(&mut self, frames: Vec<SeatFrame>, now: Instant) {
-        let Some(r) = &mut self.game else {
-            return;
-        };
-        for SeatFrame {
-            seat,
-            mut envelope,
-            replay_tile,
-        } in frames
-        {
-            if envelope.cmd == Cmd::S2cSettle as i32
-                && let Some(result) = r.game.settlement.as_mut()
+    fn send_frames(&self, frames: Vec<SeatFrame>) {
+        for f in frames {
+            let uid = self.seats[f.seat];
+            if !self.offline.contains(&uid)
+                && let Some(p) = self.members.get(&uid)
             {
-                result.match_id.clone_from(&r.id);
-                envelope = Envelope::with_body(0, Cmd::S2cSettle, Code::Ok, result);
+                p.send(f.envelope);
             }
-            r.frames[seat].push(ReplayFrame {
-                at_ms: now.duration_since(r.started).as_millis() as u64,
-                envelope: envelope.encode_to_vec(),
-                private_tile: replay_tile.map(|tile| tile.wire()),
-            });
-            if !self.offline.contains(&self.seats[seat])
-                && let Some(peer) = self.members.get(&self.seats[seat])
-            {
-                peer.send(envelope);
-            }
-        }
-        if r.game.settlement.is_some()
-            && let Some(round) = self.game.take()
-            && let Some(result) = round.game.settlement
-        {
-            let scores = std::array::from_fn(|s| result.scores[s]);
-            tracing::info!(room_id = %self.id, match_id = %round.id, hu_kind = result.hu_kind,
-                fan = result.fan, scores = ?scores, "game settled");
-            round.slot.send(MatchRecord {
-                id: round.id,
-                room: self.id.clone(),
-                players: self.seats,
-                scores,
-                hu_kind: result.hu_kind,
-                fan: result.fan,
-                frames: round.frames,
-            });
-            self.ready = self.seats.map(|uid| uid < 0);
-            self.broadcast();
         }
     }
-    fn handle(&mut self, peer: Peer, cmd: Command) -> Result<Update, Code> {
+    async fn play(&mut self, seat: usize, action: C2sAction, now: Instant) -> Result<(), Code> {
+        if self.paused.is_some() {
+            return Err(Code::BadState);
+        }
+        let r = self.game.as_ref().ok_or(Code::BadState)?;
+        let elapsed = r.elapsed(now);
+        let mut next = r.game.clone();
+        let mut frames=next.apply(seat,action,r.time(now)).map_err(|err|match err{
+            GameError::NotYourTurn=>Code::PermDenied,
+            GameError::Rules(ref e)=>{
+                error!(room_id=%self.id,match_id=%r.id,user_id=self.seats[seat],turn_id=r.game.turn(),error=%e,"rule evaluation failed");
+                Code::BadState
+            },
+            _=>Code::BadState
+        })?;
+        if let Some(result) = next.settlement.as_mut() {
+            let scores: [i32; 4] = result
+                .scores
+                .as_slice()
+                .try_into()
+                .map_err(|_| Code::BadState)?;
+            let mut competition = self.competition.clone();
+            if let Some(c) = &mut competition {
+                if !c.settle(scores) {
+                    return Err(Code::BadState);
+                }
+                result.competition = Some(c.view());
+            }
+            result.match_id.clone_from(&r.id);
+            for f in frames
+                .iter_mut()
+                .filter(|f| f.envelope.cmd == Cmd::S2cSettle as i32)
+            {
+                f.envelope = Envelope::with_body(0, Cmd::S2cSettle, Code::Ok, result);
+            }
+            let between = competition.as_ref().filter(|c| !c.complete()).map(|c| {
+                let mut h = self.header(r.id.clone(), self.seats, Some(c.clone()));
+                h.result = result.encode_to_vec();
+                h
+            });
+            if let Some(db) = self.backend.store() {
+                // 冲突或提交失败时原局仍须完整，不能提前清空房间或重复追加结算帧。
+                let record = MatchRecord {
+                    id: r.id.clone(),
+                    room: self.id.clone(),
+                    players: self.seats,
+                    scores,
+                    hu_kind: result.hu_kind,
+                    fan: result.fan,
+                    frames: r.final_frames(&frames, elapsed),
+                };
+                durable(&self.id, &record.id, || {
+                    db.finish_hand(&record, result, between.as_ref())
+                })
+                .await?;
+            }
+            tracing::info!(room_id=%self.id,match_id=%r.id,hu_kind=result.hu_kind,fan=result.fan,?scores,"game settled");
+            self.game = None;
+            self.competition = competition;
+            if between.is_some() {
+                self.between = Some((
+                    Instant::now() + Duration::from_secs(BREAK_SECS),
+                    result.clone(),
+                ));
+            } else {
+                self.ready = self.seats.map(|uid| uid < 0);
+            }
+            self.send_frames(frames);
+            self.broadcast();
+        } else {
+            if let Some(db) = self.backend.store() {
+                let entry = Move {
+                    seat,
+                    elapsed,
+                    action: action.encode_to_vec(),
+                };
+                durable(&self.id, &r.id, || {
+                    db.append_move(&r.id, r.step + 1, &entry)
+                })
+                .await?;
+            }
+            let r = self.game.as_mut().ok_or(Code::BadState)?;
+            r.game = next;
+            r.step += 1;
+            r.record(&frames, elapsed);
+            r.checkpoint(elapsed, Instant::now());
+            self.send_frames(frames);
+        }
+        Ok(())
+    }
+    fn exit(&self, uid: i64, kicked: bool) {
+        if let Some(p) = self.members.get(&uid) {
+            p.send(Envelope::with_body(
+                0,
+                Cmd::S2cRoomExit,
+                Code::Ok,
+                &S2cRoomExit {
+                    room_id: self.id.clone(),
+                    kicked,
+                },
+            ));
+        }
+    }
+    fn snapshot(&self, peer: &Peer, seq: u32, waits: bool) -> Result<(), Code> {
+        let seat = self.seat(peer.uid())?;
+        let r = self.game.as_ref().ok_or(Code::BadState)?;
+        let mut snap = r
+            .game
+            .snapshot(seat, r.time(self.paused.unwrap_or_else(Instant::now)))
+            .map_err(|_| Code::BadState)?;
+        snap.room_id.clone_from(&self.id);
+        snap.competition = self.competition.as_ref().map(Competition::view);
+        snap.recovery_ms = self.recovery_ms();
+        if self.paused.is_some() {
+            snap.awaiting_action = false;
+            snap.legal_actions.clear();
+        } else if waits {
+            snap.waits = super::waits::hints(&snap).map_err(|_| Code::BadState)?;
+        }
+        peer.send(Envelope::with_body(
+            seq,
+            Cmd::S2cGameSnapshot,
+            Code::Ok,
+            &snap,
+        ));
+        Ok(())
+    }
+    async fn handle(&mut self, peer: Peer, cmd: Command) -> Result<Update, Code> {
         let uid = peer.uid();
-        if !matches!(cmd, Command::Join(_) | Command::Online(_))
+        if !matches!(cmd, Command::Join(..) | Command::Online(_))
             && !self
                 .members
                 .get(&uid)
@@ -390,7 +726,10 @@ impl Room {
         }
         let mut update = Update::none();
         match cmd {
-            Command::Join(p) => {
+            Command::Join(p, accept_sixteen) => {
+                if self.sixteen && !accept_sixteen || self.ranked() {
+                    return Err(Code::BadState);
+                }
                 if self.members.len() >= 8 && !self.members.contains_key(&uid) {
                     return Err(Code::RoomFull);
                 }
@@ -399,17 +738,22 @@ impl Room {
                 self.broadcast();
             }
             Command::Online(p) => {
-                if !self.members.contains_key(&uid) {
+                if !self.members.contains_key(&uid) && self.seat(uid).is_err() && self.owner != uid
+                {
                     return Err(Code::NotFound);
                 }
                 self.members.insert(uid, p.clone());
                 self.offline.remove(&uid);
-                p.send(Envelope::with_body(
-                    0,
-                    Cmd::S2cRoomState,
-                    Code::Ok,
-                    &self.state(String::new()),
-                ));
+                if self.paused.is_some() && self.offline.is_empty() {
+                    self.resume(Instant::now());
+                } else {
+                    self.broadcast();
+                }
+                if let Some((_, result)) = &self.between
+                    && self.seat(uid).is_ok()
+                {
+                    p.send(Envelope::with_body(0, Cmd::S2cSettle, Code::Ok, result));
+                }
             }
             Command::Sit(seat) => {
                 self.waiting()?;
@@ -424,6 +768,7 @@ impl Room {
                 }
                 self.seats[s] = uid;
                 self.ready[s] = false;
+                self.competition = None;
                 self.broadcast();
             }
             Command::Ready(value) => {
@@ -435,24 +780,41 @@ impl Room {
             Command::Kick(target) => {
                 self.owner(uid)?;
                 self.waiting()?;
-                if target == uid {
+                if target == uid || target == 0 {
                     return Err(Code::PermDenied);
                 }
+                if !self.members.contains_key(&target) && self.seat(target).is_err() {
+                    return Err(Code::NotFound);
+                }
+                self.exit(target, true);
                 self.remove(target);
                 update.removed.push(target);
                 self.broadcast();
             }
             Command::Offline | Command::Leave => {
-                if self.game.is_some() {
-                    if matches!(cmd, Command::Offline) && self.seat(uid).is_ok() {
-                        self.offline.insert(uid);
-                    }
-                    if matches!(cmd, Command::Offline) && self.seat(uid).is_err() {
-                        self.remove(uid);
-                        update.removed.push(uid);
+                if self.locked() && (self.seat(uid).is_ok() || uid == self.owner) {
+                    if matches!(cmd, Command::Offline) {
+                        if self.seat(uid).is_ok() {
+                            self.offline.insert(uid);
+                        }
+                        self.broadcast();
+                    } else {
+                        return Err(Code::BadState);
                     }
                 } else if uid == self.owner {
-                    update.removed = self.members.keys().copied().collect();
+                    update.removed = self
+                        .members
+                        .keys()
+                        .copied()
+                        .chain(self.seats.iter().copied().filter(|&u| u > 0))
+                        .collect();
+                    update.removed.sort_unstable();
+                    update.removed.dedup();
+                    for &other in self.members.keys() {
+                        if other != uid {
+                            self.exit(other, false);
+                        }
+                    }
                     update.closed = true;
                 } else {
                     self.remove(uid);
@@ -462,16 +824,21 @@ impl Room {
             }
             Command::Start => {
                 self.owner(uid)?;
-                self.start(false)?;
+                self.waiting()?;
+                self.start(false).await?;
             }
-            Command::Practice => {
+            Command::Practice(level) => {
                 self.owner(uid)?;
                 self.waiting()?;
+                if level > 3 || self.sixteen {
+                    return Err(Code::BadAction);
+                }
                 self.seats[0] = uid;
                 self.ready[0] = true;
                 self.fill_empty_seats()?;
-                self.practice_test = true;
-                self.start(true)?;
+                self.practice_test = level == 0;
+                self.bot_level = level;
+                self.start(false).await?;
             }
             Command::Match(peers) => {
                 self.owner(uid)?;
@@ -481,9 +848,10 @@ impl Room {
                     self.members.insert(p.uid(), p);
                 }
                 self.ready = [true; 4];
-                self.start(true)?;
+                self.start(true).await?;
             }
             Command::Invite(p) => {
+                self.waiting()?;
                 p.send(Envelope::with_body(
                     0,
                     Cmd::S2cRoomState,
@@ -491,34 +859,25 @@ impl Room {
                     &self.state(self.id.clone()),
                 ));
             }
-            Command::Snapshot(seq) => {
-                let s = self.seat(uid)?;
-                let r = self.game.as_ref().ok_or(Code::BadState)?;
-                let mut snap = r
-                    .game
-                    .snapshot(s, Instant::now())
-                    .map_err(|_| Code::BadState)?;
-                snap.room_id.clone_from(&self.id);
-                peer.send(Envelope::with_body(
-                    seq,
-                    Cmd::S2cGameSnapshot,
-                    Code::Ok,
-                    &snap,
-                ));
-            }
-            Command::Action(act) => {
-                let s = self.seat(uid)?;
-                let r = self.game.as_mut().ok_or(Code::BadState)?;
-                let now = Instant::now();
-                let frames = r.game.apply(s, act, now).map_err(|err| match err {
-                    super::state_machine::GameError::NotYourTurn => Code::PermDenied,
-                    super::state_machine::GameError::Rules(ref e) => {
-                        error!(room_id=%self.id, match_id=%r.id, user_id=uid, turn_id=r.game.turn(), error=%e, "rule evaluation failed");
-                        Code::BadState
-                    }
-                    _ => Code::BadState,
-                })?;
-                self.emit(frames, now);
+            Command::Snapshot(seq, waits) => self.snapshot(&peer, seq, waits)?,
+            Command::Action(act) => self.play(self.seat(uid)?, act, Instant::now()).await?,
+            Command::Chat { room_only, text } => {
+                if self.ranked() && self.game.is_some() {
+                    return Err(Code::PermDenied);
+                }
+                if room_only {
+                    self.all(Envelope::with_body(
+                        0,
+                        Cmd::S2cChat,
+                        Code::Ok,
+                        &S2cChat {
+                            uid,
+                            name: peer.name().into(),
+                            room_id: self.id.clone(),
+                            text,
+                        },
+                    ));
+                }
             }
         }
         Ok(update)
@@ -529,6 +888,7 @@ impl Room {
         if let Ok(s) = self.seat(uid) {
             self.seats[s] = 0;
             self.ready[s] = false;
+            self.competition = None;
         }
     }
 }
@@ -537,17 +897,72 @@ impl Room {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn shutdown_cancels_a_room_stuck_in_an_unfinished_write() {
+        let (sender, receiver) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(receiver);
+        });
+        let room = RoomHandle {
+            sender,
+            task: task.abort_handle(),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            room.stop_within(Duration::from_millis(5)),
+        )
+        .await
+        .unwrap();
+        assert!(room.is_closed());
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn sixteen_hand_friend_room_requires_support_and_refuses_bots() {
+        let (a, mut rx, _) = Peer::new(1, "one".into());
+        let (b, _rx, _) = Peer::new(2, "two".into());
+        let room = RoomHandle::spawn(
+            "000010".into(),
+            a.clone(),
+            Duration::from_secs(10),
+            Duration::from_secs(20),
+            true,
+            Backend::Memory,
+        );
+        assert!(matches!(
+            room.request(b.clone(), Command::Join(b.clone(), false))
+                .await,
+            Err(Code::BadState)
+        ));
+        room.request(b.clone(), Command::Join(b.clone(), true))
+            .await
+            .unwrap();
+        assert!(
+            rx.recv()
+                .await
+                .unwrap()
+                .decode_body::<S2cRoomState>()
+                .unwrap()
+                .sixteen
+        );
+        assert!(matches!(room.admin(Some(2)).await, Err(Code::BadState)));
+        assert!(matches!(
+            room.request(a, Command::Practice(1)).await,
+            Err(Code::BadAction)
+        ));
+    }
+    #[tokio::test]
     async fn practice_starts_three_bots_and_rejects_a_second_start() {
         let (owner, mut rx, _) = Peer::new(17, "owner".into());
-        let (writer, mut jobs) = mpsc::channel(1);
         let room = RoomHandle::spawn(
             "123456".into(),
             owner.clone(),
             Duration::from_secs(10),
             Duration::from_secs(20),
-            writer,
+            false,
+            Backend::Memory,
         );
-        room.request(owner.clone(), Command::Practice)
+        room.request(owner.clone(), Command::Practice(0))
             .await
             .unwrap();
         let state = rx
@@ -564,12 +979,9 @@ mod tests {
                 .all(|seat| seat.uid < 0 && seat.ready)
         );
         assert_eq!(rx.recv().await.unwrap().cmd, Cmd::S2cDeal as i32);
+
         assert!(matches!(
-            jobs.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert!(matches!(
-            room.request(owner, Command::Practice).await,
+            room.request(owner, Command::Practice(0)).await,
             Err(Code::BadState)
         ));
     }
@@ -577,13 +989,13 @@ mod tests {
     async fn closing_a_socket_does_not_dismiss_the_room_during_session_replacement() {
         let (old, _one, _) = Peer::new(1, "owner".into());
         let (new, mut two, _) = Peer::new(1, "owner".into());
-        let (writer, _jobs) = mpsc::channel(1);
         let room = RoomHandle::spawn(
             "000001".into(),
             old.clone(),
             Duration::from_secs(10),
             Duration::from_secs(20),
-            writer,
+            false,
+            Backend::Memory,
         );
         old.close();
         room.request(old.clone(), Command::Sit(0)).await.unwrap();
@@ -610,16 +1022,16 @@ mod tests {
     async fn occupied_seat_keeps_old_seat_and_owner_leave_removes_spectators() {
         let (a, mut rx, _) = Peer::new(1, "a".into());
         let (b, _rx, _) = Peer::new(2, "b".into());
-        let (writer, _jobs) = mpsc::channel(1);
         let room = RoomHandle::spawn(
             "123456".into(),
             a.clone(),
             Duration::from_secs(10),
             Duration::from_secs(20),
-            writer,
+            false,
+            Backend::Memory,
         );
         room.request(a.clone(), Command::Sit(0)).await.unwrap();
-        room.request(b.clone(), Command::Join(b.clone()))
+        room.request(b.clone(), Command::Join(b.clone(), true))
             .await
             .unwrap();
         room.request(b.clone(), Command::Sit(1)).await.unwrap();

@@ -37,12 +37,15 @@ fn empty(seq: u32, cmd: Cmd, code: Code) -> Envelope {
         body: Vec::new(),
     }
 }
-async fn notify(s: &Server, uid: i64) {
+async fn notify(s: &Server, uid: i64, online: bool) {
     if let Ok(sync) = s.store.friends(uid).await {
-        for f in sync.friends {
+        for f in &sync.friends {
             if s.lobby.peer(f.uid).await.is_some() {
                 let _ = push_friends(s, f.uid).await;
             }
+        }
+        if online && (!sync.pending.is_empty() || !sync.friends.is_empty()) {
+            s.lobby.push_friends(uid, sync).await;
         }
     }
 }
@@ -52,7 +55,7 @@ async fn push_friends(s: &Server, uid: i64) -> Result<(), Code> {
     Ok(())
 }
 
-pub(super) async fn run(mut socket: WebSocket, s: Server) {
+pub(super) async fn run(mut socket: WebSocket, s: Server, ip: std::net::IpAddr) {
     let auth = timeout(Duration::from_secs(8), socket.recv()).await;
     let env = match auth {
         Ok(Some(Ok(Ws::Binary(bin)))) => Envelope::decode(bin).ok(),
@@ -63,7 +66,7 @@ pub(super) async fn run(mut socket: WebSocket, s: Server) {
         .filter(|e| e.cmd == Cmd::C2sAuth as i32)
         .and_then(|e| e.decode_body::<C2sAuth>().ok());
     let identity = if let Some(auth) = token {
-        match s.store.resolve(&auth.token).await {
+        match s.store.claim_session(&auth.token).await {
             Ok(identity) => Some(identity),
             Err(StoreError::Auth) => None,
             Err(error) => {
@@ -74,7 +77,7 @@ pub(super) async fn run(mut socket: WebSocket, s: Server) {
     } else {
         None
     };
-    let Some((uid, name)) = identity else {
+    let Some((uid, name, guard)) = identity else {
         let _ = timeout(
             Duration::from_secs(2),
             socket.send(Ws::Binary(
@@ -86,7 +89,7 @@ pub(super) async fn run(mut socket: WebSocket, s: Server) {
         .await;
         return;
     };
-    let (peer, mut outgoing, mut closed) = Peer::new(uid, name);
+    let (peer, mut outgoing, mut closed) = Peer::from_address(uid, name, Some(ip));
     let (mut sink, mut stream) = socket.split();
     let mut writer_closed = closed.clone();
     let writer_peer = peer.clone();
@@ -108,11 +111,22 @@ pub(super) async fn run(mut socket: WebSocket, s: Server) {
                 break;
             }
         }
+        if writer_peer.replaced() {
+            let _ = timeout(
+                Duration::from_secs(2),
+                sink.send(Ws::Binary(
+                    empty(0, Cmd::S2cAuth, Code::AuthFail)
+                        .encode_to_vec()
+                        .into(),
+                )),
+            )
+            .await;
+        }
         writer_peer.close();
     });
-    s.lobby.connect(peer.clone(), seq).await;
+    s.lobby.connect(peer.clone(), seq, guard).await;
     tracing::trace!(user_id = uid, "session authenticated");
-    notify(&s, uid).await;
+    notify(&s, uid, true).await;
     let mut limit = ChatLimit::new(Instant::now());
     let mut reported_invalid_frame = false;
     loop {
@@ -146,7 +160,7 @@ pub(super) async fn run(mut socket: WebSocket, s: Server) {
     peer.close();
     if s.lobby.disconnect(&peer).await {
         tracing::trace!(user_id = uid, "session disconnected");
-        notify(&s, uid).await;
+        notify(&s, uid, false).await;
     }
     let _ = writer.await;
 }
@@ -165,18 +179,10 @@ async fn dispatch(s: &Server, p: &Peer, e: &Envelope, limit: &mut ChatLimit) -> 
                 p.send(empty(e.seq, Cmd::S2cChat, Code::RateLimited));
                 return Ok(());
             }
-            s.lobby
-                .broadcast(Envelope::with_body(
-                    0,
-                    Cmd::S2cChat,
-                    Code::Ok,
-                    &S2cChat {
-                        uid: p.uid(),
-                        text: m.text,
-                    },
-                ))
-                .await;
-            return Ok(());
+            if std::str::from_utf8(&m.text).is_err() {
+                return Err(Code::BadAction);
+            }
+            return s.lobby.chat(p, m).await;
         }
         Cmd::C2sFriendList => return push_friends(s, p.uid()).await,
         Cmd::C2sFriendAsk | Cmd::C2sFriendResp => {
@@ -193,24 +199,28 @@ async fn dispatch(s: &Server, p: &Peer, e: &Envelope, limit: &mut ChatLimit) -> 
             push_friends(s, p.uid()).await?;
             return push_friends(s, id).await;
         }
-        Cmd::C2sRoomCreate => return s.lobby.create(p, body(e)?, false).await,
+        Cmd::C2sRoomCreate => return s.lobby.create(p, body(e)?, None).await,
         Cmd::C2sPracticeStart => {
-            body::<C2sPracticeStart>(e)?;
-            return s.lobby.create(p, C2sRoomCreate::default(), true).await;
-        }
-        Cmd::C2sRoomJoin => {
+            let req = body::<C2sPracticeStart>(e)?;
             return s
                 .lobby
-                .join(p, body::<C2sRoomJoin>(e)?.room_id.trim())
+                .create(p, C2sRoomCreate::default(), Some(req.bot_level))
+                .await;
+        }
+        Cmd::C2sRoomJoin => {
+            let req = body::<C2sRoomJoin>(e)?;
+            return s
+                .lobby
+                .join(p, req.room_id.trim(), req.accept_sixteen)
                 .await;
         }
         Cmd::C2sMatchJoin => {
-            body::<C2sMatchJoin>(e)?;
-            return s.lobby.matchmaking(p, true, e.seq).await;
+            let req = body::<C2sMatchJoin>(e)?;
+            return s.lobby.matchmaking(p, true, e.seq, req.sixteen).await;
         }
         Cmd::C2sMatchCancel => {
             body::<C2sMatchCancel>(e)?;
-            return s.lobby.matchmaking(p, false, e.seq).await;
+            return s.lobby.matchmaking(p, false, e.seq, false).await;
         }
         Cmd::C2sRoomSit => Command::Sit(body::<C2sRoomSit>(e)?.seat),
         Cmd::C2sRoomReady => Command::Ready(body::<C2sRoomReady>(e)?.ready),
@@ -225,8 +235,8 @@ async fn dispatch(s: &Server, p: &Peer, e: &Envelope, limit: &mut ChatLimit) -> 
         }
         Cmd::C2sAction => Command::Action(body(e)?),
         Cmd::C2sGameSync => {
-            body::<C2sGameSync>(e)?;
-            Command::Snapshot(e.seq)
+            let req = body::<C2sGameSync>(e)?;
+            Command::Snapshot(e.seq, req.include_waits)
         }
         Cmd::C2sRoomInvite => {
             let id = body::<C2sRoomInvite>(e)?.uid;

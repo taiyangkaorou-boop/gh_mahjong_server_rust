@@ -8,7 +8,7 @@
     :root { --bg:#f4efe6; --card:#fffaf3; --ink:#2b2118; --muted:#7a6a58; --line:#e4d8c6; --ok:#2f7d4a; --bad:#b42318; --btn:#3d6b4f; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--ink); }
-    main { max-width: 760px; margin: 0 auto; padding: 28px 16px 48px; }
+    main { max-width: 1000px; margin: 0 auto; padding: 28px 16px 48px; }
     h1 { font-size: 22px; margin: 0 0 6px; }
     p.lead { margin: 0 0 22px; color: var(--muted); line-height: 1.5; }
     section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin-bottom: 16px; }
@@ -28,139 +28,137 @@
     .bad { color: var(--bad); }
     pre { margin: 0; white-space: pre-wrap; word-break: break-all; font-size: 13px; line-height: 1.45; }
     .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+    .row {flex-wrap:wrap} .row input {min-width:130px}
+    select {font:inherit;border-radius:8px;padding:7px;border:1px solid var(--line);background:white}
+    section {overflow:auto} td {overflow-wrap:anywhere;min-width:80px;max-width:350px}
+    td button {font-size:13px;margin:2px;padding:6px 9px}
+    button.danger{background:var(--bad)} button:disabled {opacity:.5}
+    small {display:block;line-height:1.6;color:var(--muted)}
+    #log {position:sticky;top:0;z-index:1;padding:10px 14px;background:var(--card);margin:8px 0}
   </style>
 </head>
 <body>
   <main>
     <h1>国标麻将 GM</h1>
-    <p class="lead">给管理员用的小面板。先填密码（和配置文件里的 <code>gm_token</code> 一样），再填 6 位房号，点「填充电脑」。空座位会坐下电脑，电脑用和内置机器人一样的 AI，并自动准备。</p>
-
-    <section>
-      <h2>1. 密码</h2>
-      <div class="row">
-        <input id="token" type="password" placeholder="gm_token" autocomplete="off" />
-        <button class="secondary" type="button" id="saveToken">保存</button>
-      </div>
-      <div class="hint">开发配置默认密码是 gm。密码只存在你这台电脑的浏览器里。</div>
+    <p class="lead">管理房间和电脑玩家，复核举报与同桌异常。告警只供人工判断。</p>
+    <section><label for="token">管理令牌</label><div class="row">
+      <input id="token" type="password" placeholder="GBMJ_GM_TOKEN" autocomplete="off"/>
+      <button id="refresh">刷新数据</button>
+      <button class="secondary" id="clear">清除</button>
+    </div><div class="hint">令牌仅用于本页请求，关闭页面后需要重新填写。</div></section>
+    <pre id="log" role="status">输入管理令牌后刷新数据。</pre>
+    <section><h2>房间与电脑玩家</h2>
+      <div class="row"><input aria-label="房号" id="roomId" placeholder="6 位房号" maxlength="6"/>
+      <select id="level" aria-label="电脑难度"><option value="1">简单</option><option selected value="2">普通</option><option value="3">困难</option></select>
+      <button id="addBot">填充电脑</button></div>
+      <div id="rooms"></div>
     </section>
-
-    <section>
-      <h2>2. 房间</h2>
-      <div class="row" style="margin-bottom:12px">
-        <input id="roomId" placeholder="6 位房号，例如 012345" maxlength="6" />
-        <button type="button" id="addBot">填充电脑</button>
-        <button class="secondary" type="button" id="refresh">刷新列表</button>
-      </div>
-      <div id="rooms"><div class="empty">点「刷新列表」查看当前房间。</div></div>
+    <section><h2>待复核</h2><small>同一网络可能来自同一家庭或代理。结合比赛记录确认后再处理。每页最多 100 条，按提交时间排列。</small>
+      <div class="row"><select aria-label="复核类型" id="kind">
+        <option value="">全部类型</option><option value="report">玩家举报</option><option value="same_ip">同地址</option>
+        <option value="same_table">频繁同桌</option><option value="one_way">单向放铳</option><option value="multi_login">重复登录</option>
+      </select><button id="previous" disabled>上一页</button><button id="next" disabled>下一页</button></div>
+      <div id="reviews"></div>
     </section>
-
-    <section>
-      <h2>3. 结果</h2>
-      <pre id="log">还没有操作。</pre>
+    <section id="edit"><h2>复核与封禁</h2><p id="context">手动管理账号</p>
+      <div class="row"><input id="uid" type="number" min="1" placeholder="玩家 UID" aria-label="玩家 UID"/>
+      <input id="hours" type="number" value="24" min="1" max="87600" aria-label="封禁小时"/>
+      <input id="reason" maxlength="200" placeholder="处理理由（必填）" aria-label="处理理由"/>
+      <button id="dismiss" disabled>无需处罚</button><button id="ban" class="danger">封禁</button>
+      <button id="unban" class="secondary">解封</button><button id="cancel" class="secondary">取消选择</button></div>
+      <small>封禁时长以小时计。封禁会结束在线会话。</small>
     </section>
+    <section><h2>生效中的封禁</h2><div id="bans"></div></section>
+    <section><h2>最近 50 条操作</h2><div id="history"></div></section>
   </main>
   <script>
-    const $ = (id) => document.getElementById(id);
-    const tokenInput = $("token");
-    tokenInput.value = localStorage.getItem("gm_token") || "";
-
-    $("saveToken").onclick = () => {
-      localStorage.setItem("gm_token", tokenInput.value.trim());
-      say("密码已保存。", true);
-    };
-
-    $("refresh").onclick = () => loadRooms();
-    $("addBot").onclick = () => addBot($("roomId").value.trim());
-
-    function headers() {
-      return { "Content-Type": "application/json", "X-GM-Token": tokenInput.value.trim() };
+    const $=id=>document.getElementById(id);
+    const kinds={report:"玩家举报",same_ip:"同地址",same_table:"频繁同桌",one_way:"单向放铳",multi_login:"重复登录",
+      ban:"封禁",unban:"解封",dismiss:"无需处罚"};
+    let selected=null;
+    let cursors=[0], nextCursor=0, requestId=0;
+    function say(message,ok=false){$("log").textContent=message;$("log").className=ok?"ok":"bad";}
+    function button(text,fn){
+      const b=document.createElement("button");b.type="button";b.textContent=text;b.onclick=fn;return b;
     }
-
-    function say(text, ok) {
-      const el = $("log");
-      el.className = ok ? "ok" : "bad";
-      el.textContent = text;
-    }
-
-    async function loadRooms() {
-      try {
-        const resp = await fetch("/gm/api/rooms", { headers: headers() });
-        const data = await resp.json();
-        if (resp.status === 401) {
-          say("密码不对。请看配置文件里的 gm_token。", false);
-          return;
+    function show(id,columns,rows){
+      const box=$(id);box.replaceChildren();
+      if(!rows.length){box.textContent="暂无记录";return;}
+      const table=document.createElement("table");
+      for(const [i,values] of [columns,...rows].entries()){
+        const tr=table.insertRow();
+        for(const value of values){
+          const cell=document.createElement(i?"td":"th");
+          if(value instanceof Node)cell.append(value);else cell.textContent=String(value??"");
+          tr.append(cell);
         }
-        if (!resp.ok) {
-          say(data.error || ("刷新失败 HTTP " + resp.status), false);
-          return;
-        }
-        renderRooms(data.rooms || []);
-        say("房间列表已刷新，共 " + (data.rooms || []).length + " 间。", true);
-      } catch (e) {
-        say("刷新失败：" + e, false);
       }
+      box.append(table);
     }
-
-    function renderRooms(rooms) {
-      const box = $("rooms");
-      if (!rooms.length) {
-        box.innerHTML = '<div class="empty">现在没有房间。请先在游戏里开房，再把 6 位房号填上来。</div>';
-        return;
-      }
-      const rows = rooms.map((r) => {
-        const seats = (r.seats || []).map((s) => {
-          if (!s.uid) return "空";
-          const tag = s.bot ? "电脑" : "人";
-          const ready = s.ready ? "已准备" : "未准备";
-          return (s.name || ("uid" + s.uid)) + "（" + tag + "，" + ready + "）";
-        }).join(" / ");
-        return "<tr><td>" + r.room_id + "</td><td>" + r.owner + "</td><td>" + seats + "</td><td><button type='button' data-room='" + r.room_id + "'>填充电脑</button></td></tr>";
-      }).join("");
-      box.innerHTML = "<table><thead><tr><th>房号</th><th>房主 uid</th><th>座位</th><th></th></tr></thead><tbody>" + rows + "</tbody></table>";
-      box.querySelectorAll("button[data-room]").forEach((btn) => {
-        btn.onclick = () => {
-          $("roomId").value = btn.getAttribute("data-room");
-          addBot(btn.getAttribute("data-room"));
-        };
-      });
+    const date=s=>new Date(s).toLocaleString();
+    async function api(path,body){
+      if(!$("token").value.trim())throw Error("请填写管理令牌");
+      const response=await fetch("/gm/api/"+path,{method:body?"POST":"GET",cache:"no-store",
+        headers:{"X-GM-Token":$("token").value.trim(),"Content-Type":"application/json"},
+        body:body?JSON.stringify(body):undefined});
+      if(!response.ok)throw Error(response.status===401?"管理令牌无效":"操作失败，请检查房间、账号和复核状态 ("+response.status+")");
+      return response.json();
     }
-
-    async function addBot(roomId) {
-      if (!/^\d{6}$/.test(roomId)) {
-        say("请填写 6 位数字房号。", false);
-        return;
-      }
-      localStorage.setItem("gm_token", tokenInput.value.trim());
-      try {
-        const resp = await fetch("/gm/api/addbot", {
-          method: "POST",
-          headers: headers(),
-          body: JSON.stringify({ room_id: roomId }),
-        });
-        const data = await resp.json();
-        if (resp.status === 401) {
-          say("密码不对。", false);
-          return;
-        }
-        if (!resp.ok) {
-          say(explain(data.error) || ("失败 HTTP " + resp.status), false);
-          await loadRooms();
-          return;
-        }
-        say("房间 " + roomId + " 已填充 " + data.added + " 个电脑。电脑已自动准备，房主可以开局。", true);
-        renderRooms([data]);
-        $("roomId").value = roomId;
-      } catch (e) {
-        say("请求失败：" + e, false);
-      }
+    function select(r,uid){
+      selected=r;
+      $("uid").value=uid||"";$("reason").value="";
+      $("context").textContent=r?"记录 #"+r.id+" · "+kinds[r.kind]+" · "+r.detail:"手动管理账号";
+      $("dismiss").disabled=!r;$("unban").disabled=!!r;
+      if(uid)$("edit").scrollIntoView({block:"center"});
     }
-
-    function explain(err) {
-      if (err === "not found") return "找不到这个房间。请确认房号，或先点刷新列表。";
-      if (err === "bad state") return "对局已经开始，不能再加电脑。";
-      if (err === "room full") return "四个座位都有人了，没有空位。";
-      return err;
+    async function refresh(success="数据已刷新"){
+      const id=++requestId;
+      const params=new URLSearchParams({after:String(cursors.at(-1))});
+      if($("kind").value)params.set("kind",$("kind").value);
+      $("previous").disabled=$("next").disabled=true;
+      try{
+        const [{rooms},data]=await Promise.all([api("rooms"),api("reviews?"+params)]);
+        if(id!==requestId)return;
+        nextCursor=data.more?data.reviews.at(-1).id:0;
+        $("previous").disabled=cursors.length===1;
+        $("next").disabled=!nextCursor;
+        show("rooms",["房号","模式","座位","操作"],rooms.map(r=>[r.room_id,r.sixteen?
+          (r.ranked?"计分赛":"好友赛")+" · "+r.hand+"/16":"单局",
+          r.seats.map(s=>s.uid?s.name+" ("+s.uid+")"+(s.online?"":" 离线"):"空").join(" · "),
+          r.recovery_ms?"等待重连":r.phase?"进行中":r.sixteen?"限真人":button("填充电脑",()=>add(r.room_id))]));
+        show("reviews",["类型","相关 UID","详情","局号或时间标识","提交时间","操作"],data.reviews.map(r=>[
+          kinds[r.kind],r.actor_name+" ("+r.actor+") → "+r.target_name+" ("+r.target+")",r.detail,r.context_id,date(r.created_at),
+          button("复核",()=>select(r,r.target))]));
+        show("bans",["玩家","解封时间","理由","操作"],data.bans.map(b=>[
+          b.name+" ("+b.uid+")",date(b.until_at),b.reason,button("管理",()=>select(null,b.uid))]));
+        show("history",["时间","UID","操作","复核编号","理由"],data.history.map(a=>[
+          date(a.created_at),a.target,kinds[a.kind],a.review_id??"手动",a.reason]));
+        say(success,true);
+      }catch(e){if(id===requestId)say(e.message);}
     }
+    async function add(id){
+      if(!/^\d{6}$/.test(id))return say("请填写 6 位房号");
+      try{await api("addbot",{room_id:id,bot_level:Number($("level").value)});await refresh("已填充电脑");}catch(e){say(e.message);}
+    }
+    async function decide(action){
+      const uid=Number($("uid").value),hours=Number($("hours").value),reason=$("reason").value.trim();
+      if(!Number.isSafeInteger(uid)||uid<1||!reason)return say("请填写 UID 和处理理由");
+      if(action==="ban"&&(!Number.isInteger(hours)||hours<1||hours>87600))return say("封禁时长应为 1 至 87600 小时");
+      if(!confirm("确认对 UID "+uid+" 执行「"+kinds[action]+"」"+(action==="ban"?hours+" 小时":"")+"？"))return;
+      try{
+        await api("decision",{uid,action,hours:action==="ban"?hours:0,reason,review_id:selected?.id});
+        select(null);await refresh("操作已记录");
+      }catch(e){say(e.message);}
+    }
+    $("kind").onchange=()=>{cursors=[0];select(null);refresh();};
+    $("previous").onclick=()=>{if(cursors.length>1)cursors.pop();select(null);refresh();};
+    $("next").onclick=()=>{if(nextCursor)cursors.push(nextCursor);select(null);refresh();};
+    $("refresh").onclick=()=>refresh();
+    $("addBot").onclick=()=>add($("roomId").value.trim());
+    $("clear").onclick=()=>{requestId++;cursors=[0];nextCursor=0;$("previous").disabled=$("next").disabled=true;$("kind").value="";
+      $("token").value="";select(null);for(const id of ["rooms","reviews","bans","history"])$(id).replaceChildren();say("已清除",true);};
+    $("cancel").onclick=()=>select(null);
+    for(const action of ["ban","unban","dismiss"])$(action).onclick=()=>decide(action);
   </script>
 </body>
 </html>
