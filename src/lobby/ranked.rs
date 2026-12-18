@@ -139,9 +139,7 @@ impl Lobby {
                 return;
             };
             // 新建房间的首条命令先入队。重连、离线、退桌不能抢在开桌之前。
-            let Ok(ready) = room
-                .enqueue(a, Command::Ranked(participants.clone(), hands))
-                .await
+            let Ok(ready) = room.try_enqueue(a, Command::Ranked(participants.clone(), hands))
             else {
                 return;
             };
@@ -155,16 +153,7 @@ impl Lobby {
             tokio::spawn(async move {
                 let opened = matches!(ready.await, Ok(Ok(_)));
                 if !opened {
-                    lobby
-                        .update(
-                            &id,
-                            &room,
-                            Update {
-                                closed: true,
-                                removed: uids.to_vec(),
-                            },
-                        )
-                        .await;
+                    lobby.discard_unopened(&id, &room).await;
                 }
                 for p in participants {
                     let mut response = state(0, hands, false);

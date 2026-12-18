@@ -245,22 +245,26 @@ impl RoomHandle {
         Self { sender, task }
     }
     pub async fn request(&self, peer: Peer, cmd: Command) -> Result<Update, Code> {
-        self.enqueue(peer, cmd)
-            .await?
+        let (reply, rx) = oneshot::channel();
+        self.sender
+            .send(Request::Player { peer, cmd, reply })
             .await
-            .map_err(|_| Code::NotFound)?
+            .map_err(|_| Code::NotFound)?;
+        rx.await.map_err(|_| Code::NotFound)?
     }
-    /// 大厅只在提交成员变更的顺序时持锁，收到回执前就应释放大厅锁。
-    pub async fn enqueue(
+    /// 与大厅索引同步的入队不能等空位，忙桌拒绝本次请求，其他桌照常处理。
+    pub fn try_enqueue(
         &self,
         peer: Peer,
         cmd: Command,
     ) -> Result<oneshot::Receiver<Result<Update, Code>>, Code> {
         let (reply, rx) = oneshot::channel();
         self.sender
-            .send(Request::Player { peer, cmd, reply })
-            .await
-            .map_err(|_| Code::NotFound)?;
+            .try_send(Request::Player { peer, cmd, reply })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => Code::RateLimited,
+                mpsc::error::TrySendError::Closed(_) => Code::NotFound,
+            })?;
         Ok(rx)
     }
     pub fn same(&self, other: &Self) -> bool {
@@ -876,6 +880,10 @@ impl Room {
                 self.broadcast();
             }
             Command::Online(p) => {
+                // 排队等候时账号可能再次换线，旧连接不能替换后来已上线的连接。
+                if p.replaced() {
+                    return Ok(update);
+                }
                 if !self.members.contains_key(&uid) && self.seat(uid).is_err() && self.owner != uid
                 {
                     return Err(Code::NotFound);
@@ -1065,6 +1073,20 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 单线程测试在让出执行权之前填满收件箱，避免依赖真实网络或慢事务的时序。
+    impl RoomHandle {
+        pub(crate) fn fill_mailbox_for_test(&self) {
+            for _ in 0..self.sender.max_capacity() {
+                let (reply, _) = oneshot::channel();
+                assert!(
+                    self.sender
+                        .try_send(Request::Admin { fill: None, reply })
+                        .is_ok()
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn shutdown_cancels_a_room_stuck_in_an_unfinished_write() {
         let (sender, receiver) = mpsc::channel(1);

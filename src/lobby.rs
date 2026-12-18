@@ -112,28 +112,24 @@ impl Lobby {
         if let Some(hands) = dir.ranked_hands(peer.uid()) {
             peer.send(ranked::state(0, hands, true));
         }
-        if let Ok((id, room)) = Self::room(&dir, peer.uid()) {
-            let reply = room
-                .enqueue(peer.clone(), Command::Online(peer.clone()))
-                .await;
-            drop(dir);
-            let failed = match reply {
-                Ok(rx) => !matches!(rx.await, Ok(Ok(_))),
-                Err(_) => true,
-            };
-            if failed {
-                let mut dir = self.dir.lock().await;
-                if room.is_closed() {
-                    Self::prune(&mut dir);
-                } else if Self::current(&dir, &peer)
-                    && dir.membership.get(&peer.uid()) == Some(&id)
-                    && dir.rooms.get(&id).is_some_and(|r| r.same(&room))
-                {
-                    dir.membership.remove(&peer.uid());
-                }
+        // 上下线消息不能随拥塞丢掉。先释放全局目录锁，座位归属在房间内复核。
+        let target = Self::room(&dir, peer.uid());
+        drop(dir);
+        if let Ok((id, room)) = target
+            && room
+                .request(peer.clone(), Command::Online(peer.clone()))
+                .await
+                .is_err()
+        {
+            let mut dir = self.dir.lock().await;
+            if room.is_closed() {
+                Self::prune(&mut dir);
+            } else if Self::current(&dir, &peer)
+                && dir.membership.get(&peer.uid()) == Some(&id)
+                && dir.rooms.get(&id).is_some_and(|r| r.same(&room))
+            {
+                dir.membership.remove(&peer.uid());
             }
-        } else {
-            drop(dir);
         }
         if previous.is_some()
             && let Some(db) = self.backend.store()
@@ -151,14 +147,12 @@ impl Lobby {
         dir.peers.remove(&peer.uid());
         dir.queue.retain(|&(id, _)| id != peer.uid());
         dir.ranked.retain(|e| e.uid != peer.uid());
-        if let Ok((id, room)) = Self::room(&dir, peer.uid()) {
-            let reply = room.enqueue(peer.clone(), Command::Offline).await;
-            drop(dir);
-            if let Ok(rx) = reply
-                && let Ok(Ok(u)) = rx.await
-            {
-                self.update(&id, &room, u).await;
-            }
+        let target = Self::room(&dir, peer.uid());
+        drop(dir);
+        if let Ok((id, room)) = target
+            && let Ok(u) = room.request(peer.clone(), Command::Offline).await
+        {
+            self.update(&id, &room, u).await;
         }
         true
     }
@@ -302,16 +296,23 @@ impl Lobby {
             None if m.bot_level != 0 => Command::BotDifficulty(m.bot_level),
             None => Command::Online(p.clone()),
         };
+        // 首条命令先入队，再公开房号，避免换线抢在开桌前面。
+        let ready = room.try_enqueue(p.clone(), command)?;
         dir.membership.insert(p.uid(), id.clone());
         dir.rooms.insert(id.clone(), room.clone());
         drop(dir);
-        if let Err(e) = room.request(p.clone(), command).await {
-            let mut dir = self.dir.lock().await;
-            dir.membership.retain(|_, r| r != &id);
-            dir.rooms.remove(&id);
+        if let Err(e) = ready.await.unwrap_or(Err(Code::NotFound)) {
+            self.discard_unopened(&id, &room).await;
             return Err(e);
         }
         Ok(())
+    }
+    async fn discard_unopened(&self, id: &str, room: &RoomHandle) {
+        let mut dir = self.dir.lock().await;
+        if dir.rooms.get(id).is_some_and(|r| r.same(room)) {
+            dir.membership.retain(|_, r| r != id);
+            dir.rooms.remove(id);
+        }
     }
     pub async fn join(&self, p: &Peer, id: &str, accept_sixteen: bool) -> Result<(), Code> {
         self.join_with(p, id, Command::Join(p.clone(), accept_sixteen))
@@ -340,7 +341,7 @@ impl Lobby {
             return Err(Code::BadState);
         }
         let room = dir.rooms.get(id).ok_or(Code::NotFound)?.clone();
-        let rx = room.enqueue(p.clone(), cmd).await?;
+        let rx = room.try_enqueue(p.clone(), cmd)?;
         let new = dir.membership.insert(p.uid(), id.to_owned()).is_none();
         drop(dir);
         let result = rx.await.unwrap_or(Err(Code::NotFound));
@@ -368,7 +369,7 @@ impl Lobby {
             cmd,
             Command::Leave | Command::Kick(_) | Command::Dissolve(_)
         ) {
-            let rx = room.enqueue(p.clone(), cmd).await?;
+            let rx = room.try_enqueue(p.clone(), cmd)?;
             drop(dir);
             self.update(&id, &room, rx.await.map_err(|_| Code::NotFound)??)
                 .await;
@@ -418,17 +419,16 @@ impl Lobby {
                 let group: [Peer; 4] = group.try_into().map_err(|_| Code::BadState)?;
                 let owner = group[0].clone();
                 let (id, room) = self.new_room(&dir, &owner, 0, 0, sixteen)?;
+                let ready = room.try_enqueue(owner, Command::Match(group.clone()))?;
                 for player in &group {
                     dir.membership.insert(player.uid(), id.clone());
                     dir.queue.retain(|&(u, _)| u != player.uid());
                 }
                 dir.rooms.insert(id.clone(), room.clone());
                 drop(dir);
-                let result = room.request(owner, Command::Match(group.clone())).await;
+                let result = ready.await.unwrap_or(Err(Code::NotFound));
                 if result.is_err() {
-                    let mut dir = self.dir.lock().await;
-                    dir.membership.retain(|_, r| r != &id);
-                    dir.rooms.remove(&id);
+                    self.discard_unopened(&id, &room).await;
                 }
                 for player in group {
                     player.send(Envelope::with_body(
@@ -530,6 +530,119 @@ impl Lobby {
 #[cfg(test)]
 mod tests {
     use super::*;
+    async fn busy_table() -> (Lobby, Peer, Peer, String, RoomHandle) {
+        let lobby = Lobby::new(Backend::Memory, 2);
+        let (owner, _owner_rx, _) = Peer::new(1, "owner".into());
+        let (other, _other_rx, _) = Peer::new(2, "other".into());
+        lobby.connect(owner.clone(), 1, SessionGuard::Test).await;
+        lobby.connect(other.clone(), 1, SessionGuard::Test).await;
+        lobby
+            .create(&owner, C2sRoomCreate::default(), None)
+            .await
+            .unwrap();
+        let (id, room) = Lobby::room(&*lobby.dir.lock().await, owner.uid()).unwrap();
+        room.fill_mailbox_for_test();
+        (lobby, owner, other, id, room)
+    }
+
+    #[tokio::test]
+    async fn full_mailbox_rejects_joins_and_votes_without_reserving_a_seat_or_blocking_the_lobby() {
+        use std::task::Poll;
+        let (lobby, owner, guest, id, _) = busy_table().await;
+        let mut join = std::pin::pin!(lobby.join(&guest, &id, false));
+        assert_eq!(
+            futures_util::poll!(join.as_mut()),
+            Poll::Ready(Err(Code::RateLimited))
+        );
+        let mut watch = std::pin::pin!(lobby.watch(
+            &guest,
+            C2sWatch {
+                room_id: id.clone(),
+                mode: WatchMode::Delayed.into()
+            },
+            2
+        ));
+        assert_eq!(
+            futures_util::poll!(watch.as_mut()),
+            Poll::Ready(Err(Code::RateLimited))
+        );
+        let mut vote =
+            std::pin::pin!(lobby.route(&owner, Command::Dissolve(C2sDissolve::default())));
+        assert_eq!(
+            futures_util::poll!(vote.as_mut()),
+            Poll::Ready(Err(Code::RateLimited))
+        );
+        let dir = lobby.dir.try_lock().expect("one table held the directory");
+        assert_eq!(dir.membership.get(&owner.uid()), Some(&id));
+        assert!(!dir.membership.contains_key(&guest.uid()));
+        drop(dir);
+        lobby
+            .create(&guest, C2sRoomCreate::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(lobby.overview().await.rooms.len(), 2);
+        lobby.close().await;
+    }
+
+    #[tokio::test]
+    async fn full_mailbox_reconnect_and_disconnect_leave_other_tables_responsive() {
+        let (lobby, owner, guest, _id, room) = busy_table().await;
+        let (next, _rx, _) = Peer::new(owner.uid(), "next".into());
+        let mut connect = std::pin::pin!(lobby.connect(next.clone(), 2, SessionGuard::Test));
+        assert!(futures_util::poll!(connect.as_mut()).is_pending());
+        assert!(lobby.dir.try_lock().is_ok(), "reconnect held directory");
+        lobby
+            .create(&guest, C2sRoomCreate::default(), None)
+            .await
+            .unwrap();
+        connect.await;
+        assert!(!lobby.disconnect(&owner).await);
+        room.fill_mailbox_for_test();
+        let mut drop_session = std::pin::pin!(lobby.disconnect(&next));
+        assert!(futures_util::poll!(drop_session.as_mut()).is_pending());
+        assert!(lobby.dir.try_lock().is_ok(), "disconnect held directory");
+        assert!(drop_session.await);
+        assert!(!lobby.active(&next).await);
+        assert!(lobby.active(&guest).await);
+        assert_eq!(lobby.overview().await.rooms.len(), 1);
+        lobby.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_open_cannot_remove_a_new_table_reusing_the_room_id() {
+        let (lobby, owner, guest, id, room) = busy_table().await;
+        let stale = RoomHandle::spawn(
+            id.clone(),
+            guest,
+            Duration::from_secs(10),
+            Duration::from_secs(20),
+            false,
+            Backend::Memory,
+        );
+        lobby.discard_unopened(&id, &stale).await;
+        let current = Lobby::room(&*lobby.dir.lock().await, owner.uid()).unwrap();
+        assert!(current.1.same(&room));
+        lobby.discard_unopened(&id, &room).await;
+        let dir = lobby.dir.lock().await;
+        assert!(dir.membership.is_empty() && dir.rooms.is_empty());
+        drop(dir);
+        stale.stop().await;
+        room.stop().await;
+    }
+
+    #[tokio::test]
+    async fn late_online_from_a_replaced_socket_cannot_take_over_the_room() {
+        let (lobby, owner, _guest, _, room) = busy_table().await;
+        let (latest, _rx, _) = Peer::new(owner.uid(), "latest".into());
+        lobby.connect(latest.clone(), 2, SessionGuard::Test).await;
+        assert!(owner.replaced());
+        let _ = room.request(owner.clone(), Command::Online(owner)).await;
+        lobby
+            .route(&latest, Command::Sit(0))
+            .await
+            .expect("latest peer owns the seat");
+        lobby.close().await;
+    }
     #[tokio::test]
     async fn old_disconnect_preserves_new_connection_and_queued_users_can_cancel() {
         let lobby = Lobby::new(Backend::Memory, 2);
