@@ -5,7 +5,7 @@ use crate::{
     room::round::{Header, Move},
 };
 use serde::Serialize;
-use sqlx::{PgConnection, types::Json};
+use sqlx::{PgConnection, Row, types::Json};
 use std::net::IpAddr;
 
 #[derive(Serialize)]
@@ -79,6 +79,7 @@ impl Store {
             if h.room != room || h.id != id || h.validate().is_err() {
                 return Err(conflict());
             }
+            self.check_competition_progress(&h).await?;
             let moves: Vec<(i32, Json<Move>)> = sqlx::query_as(
                 "SELECT step,action FROM active_moves WHERE match_id=$1 ORDER BY step",
             )
@@ -97,6 +98,50 @@ impl Store {
             result.push((h, moves.into_iter().map(|(_, m)| m.0).collect()));
         }
         Ok(result)
+    }
+
+    /// 换座后必须按 UID 将累计分与上一盘核对，避免损坏的存档改变整场名次。
+    async fn check_competition_progress(&self, h: &Header) -> Result<(), sqlx::Error> {
+        let Some(c) = &h.competition else {
+            return Ok(());
+        };
+        let played = if c.settled { c.hand } else { c.hand - 1 };
+        let rows = sqlx::query(
+            "SELECT h.match_id,h.hand,h.ranked,s.uid,s.total,m.score
+             FROM competition_hands h JOIN competition_scores s USING(match_id)
+             JOIN match_seats m USING(match_id,uid)
+             WHERE h.competition_id=$1 AND h.hand >= $2",
+        )
+        .bind(&c.id)
+        .bind(i16::from(played))
+        .fetch_all(&self.pool)
+        .await?;
+        if rows.len() != if played == 0 { 0 } else { 4 } {
+            return Err(conflict());
+        }
+        let previous = h.intermission().map_err(|_| conflict())?;
+        let view = c.view();
+        for row in rows {
+            let uid: i64 = row.try_get("uid")?;
+            let seat = h
+                .seats
+                .iter()
+                .position(|&u| u == uid)
+                .ok_or_else(conflict)?;
+            if row.try_get::<i16, _>("hand")? != i16::from(played)
+                || row.try_get::<bool, _>("ranked")? != c.ranked
+                || row.try_get::<i32, _>("total")? != view.totals[seat]
+            {
+                return Err(conflict());
+            }
+            if let Some(result) = &previous
+                && (row.try_get::<&str, _>("match_id")? != h.id
+                    || row.try_get::<i32, _>("score")? != result.scores[seat])
+            {
+                return Err(conflict());
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn start_hand(
@@ -469,6 +514,8 @@ mod tests {
                     competition: Some(c.view()),
                     match_id: h.id.clone(),
                     hu_kind: 2,
+                    scores: scores.to_vec(),
+                    fan: 10,
                     winner: by_user(users[0]),
                     discarder: by_user(users[1]),
                     ..Default::default()
@@ -502,6 +549,29 @@ mod tests {
                             .iter()
                             .any(|(a, m)| a.id == h.id && a.result == h.result && m.is_empty())
                     );
+                    // 即使存档自身的四家分数相加为零，也必须与正式归档逐人相符。
+                    sqlx::query(
+                        "UPDATE competition_scores SET total=total+1 WHERE match_id=$1 AND uid=$2",
+                    )
+                    .bind(&record.id)
+                    .bind(users[0])
+                    .execute(&db.pool)
+                    .await?;
+                    let damaged = db.journals().await;
+                    sqlx::query(
+                        "UPDATE competition_scores SET total=total-1 WHERE match_id=$1 AND uid=$2",
+                    )
+                    .bind(&record.id)
+                    .bind(users[0])
+                    .execute(&db.pool)
+                    .await?;
+                    assert!(
+                        damaged.is_err(),
+                        "recovery ignored conflicting recorded totals"
+                    );
+                    let limited = crate::lobby::Lobby::new(crate::room::actor::Backend::Memory, 0);
+                    assert!(limited.restore(&db).await.is_err());
+                    assert!(limited.admin_rooms().await.is_empty());
                 }
                 if n < 16 {
                     // 参赛者可以复盘已结算的盘，但在整场结束前不能将它分享给外部玩家。

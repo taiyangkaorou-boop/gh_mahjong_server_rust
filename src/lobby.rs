@@ -38,12 +38,23 @@ impl Lobby {
     /// 恢复索引后才开始接受连接。错误日志需要人工检查，不能静默开一盘新牌。
     pub async fn restore(&self, store: &crate::storage::Store) -> anyhow::Result<()> {
         let rows = store.journals().await?;
-        let mut dir = self.dir.lock().await;
+        anyhow::ensure!(
+            rows.len() <= self.max_rooms,
+            "active room count exceeds max_rooms"
+        );
+        let mut membership = HashMap::new();
+        let mut competitions = std::collections::HashSet::new();
         let mut prepared = Vec::with_capacity(rows.len());
         for (h, moves) in rows {
             let id = h.room.clone();
+            if let Some(c) = &h.competition {
+                anyhow::ensure!(
+                    competitions.insert(c.id.clone()),
+                    "duplicate active competition"
+                );
+            }
             for uid in h.seats.into_iter().chain([h.owner]).filter(|&u| u > 0) {
-                let prev = dir.membership.insert(uid, id.clone());
+                let prev = membership.insert(uid, id.clone());
                 anyhow::ensure!(
                     prev.is_none_or(|old| old == id),
                     "player in conflicting active rooms"
@@ -53,6 +64,8 @@ impl Lobby {
             tracing::info!(room_id=%id,steps=moves.len(),"recovered room");
             prepared.push((id, room));
         }
+        let mut dir = self.dir.lock().await;
+        dir.membership = membership;
         let start = std::time::Instant::now();
         for (id, room) in prepared {
             dir.rooms.insert(id, room.launch(start));

@@ -49,6 +49,20 @@ impl Competition {
         self.hand == HANDS && self.settled
     }
 
+    /// 恢复时先核对盘号和原始阵容，再用盘号索引换座表。
+    pub fn valid_progress(&self) -> bool {
+        (1..=HANDS).contains(&self.hand)
+            && self.id.len() == 32
+            && self.id.bytes().all(|b| b.is_ascii_hexdigit())
+            && self
+                .players
+                .iter()
+                .enumerate()
+                .all(|(i, &uid)| uid > 0 && !self.players[..i].contains(&uid))
+            && self.totals.into_iter().map(i64::from).sum::<i64>() == 0
+            && (self.hand != 1 || self.settled || self.totals == [0; 4])
+    }
+
     pub fn advance(&mut self) -> bool {
         if !self.settled || self.complete() {
             return false;
@@ -59,12 +73,20 @@ impl Competition {
     }
 
     pub fn settle(&mut self, scores: [i32; 4]) -> bool {
-        if self.settled {
+        if self.settled
+            || !(1..=HANDS).contains(&self.hand)
+            || scores.into_iter().map(i64::from).sum::<i64>() != 0
+        {
             return false;
         }
+        let mut updated = self.totals;
         for (seat, player) in self.order().into_iter().enumerate() {
-            self.totals[player] += scores[seat];
+            let Some(value) = updated[player].checked_add(scores[seat]) else {
+                return false;
+            };
+            updated[player] = value;
         }
+        self.totals = updated;
         self.settled = true;
         true
     }
@@ -124,6 +146,19 @@ mod tests {
             ]
         );
         assert_eq!(c.view().standard_twelfths.iter().sum::<u32>(), 84);
+    }
+
+    #[test]
+    fn recovery_rejects_invalid_settlement_without_partially_updating_totals() {
+        let mut c = Competition::new([1, 2, 3, 4], true);
+        assert!(!c.settle([1, 0, 0, 0]));
+        assert!(!c.settled);
+        assert_eq!(c.totals, [0; 4]);
+        c.totals = [0, i32::MAX, -i32::MAX, 0];
+        let previous = c.totals;
+        assert!(!c.settle([-1, 1, 0, 0]));
+        assert_eq!(c.totals, previous);
+        assert!(!c.settled);
     }
 
     #[test]

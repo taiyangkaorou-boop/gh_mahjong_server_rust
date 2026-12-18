@@ -1,6 +1,6 @@
 //! 以初始牌墙和每次已接受的动作重建房间，暂停期间不推进比赛时钟。
 use super::{
-    competition::{Competition, HANDS},
+    competition::Competition,
     state_machine::{Game, GameError, SeatFrame},
 };
 use crate::{proto::*, storage::ReplayFrame, tile::Tile};
@@ -46,8 +46,9 @@ impl Header {
             return Err(GameError::BadAction);
         }
         if let Some(c) = &self.competition {
-            if !(1..=HANDS).contains(&c.hand)
+            if !c.valid_progress()
                 || c.seats() != self.seats
+                || !self.seats.contains(&self.owner)
                 || c.complete()
                 || self.seats.iter().any(|&uid| uid < 0)
                 || self.practice_test
@@ -74,6 +75,12 @@ impl Header {
         let result = S2cSettle::decode(self.result.as_slice()).map_err(|_| GameError::BadAction)?;
         if result.match_id != self.id
             || result.competition != self.competition.as_ref().map(Competition::view)
+            || result.scores.len() != 4
+            || result.scores.iter().copied().map(i64::from).sum::<i64>() != 0
+            || result
+                .competition
+                .as_ref()
+                .is_some_and(|c| c.hand == 1 && c.totals != result.scores)
         {
             return Err(GameError::BadAction);
         }
@@ -297,6 +304,40 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn recovery_rejects_invalid_competition_identity_scores_and_intermission() {
+        for (path, value) in [
+            ("id", serde_json::json!("bad-id")),
+            ("totals", serde_json::json!([1, 0, 0, 0])),
+            ("totals", serde_json::json!([2, -2, 0, 0])),
+        ] {
+            let mut data = serde_json::to_value(header()).unwrap();
+            data["competition"][path] = value;
+            let h: Header = serde_json::from_value(data).unwrap();
+            assert!(h.validate().is_err(), "accepted corrupt {path}");
+        }
+        let mut h = header();
+        h.owner = 9;
+        assert!(h.validate().is_err());
+        h.owner = 1;
+        let c = h.competition.as_mut().unwrap();
+        assert!(c.settle([32, -16, -8, -8]));
+        let mut result = S2cSettle {
+            match_id: h.id.clone(),
+            competition: Some(c.view()),
+            scores: vec![32, -16, -8, -8],
+            ..Default::default()
+        };
+        h.wall.clear();
+        h.result = result.encode_to_vec();
+        assert_eq!(h.intermission().unwrap(), Some(result.clone()));
+        for scores in [vec![], vec![1, 0, 0, 0], vec![0, 0, 0, 0]] {
+            result.scores = scores;
+            h.result = result.encode_to_vec();
+            assert!(h.intermission().is_err());
+        }
+    }
+
     #[test]
     fn invalid_or_incompatible_journals_are_rejected() {
         let mut h = header();
