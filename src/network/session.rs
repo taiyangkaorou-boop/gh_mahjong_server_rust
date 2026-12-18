@@ -55,10 +55,24 @@ async fn push_friends(s: &Server, uid: i64) -> Result<(), Code> {
     Ok(())
 }
 
+// 收到 Close 后 tungstenite 已缓存对端的关闭码和原因。必须驱动写端完成刷新，
+// 否则客户端只会看到异常断开。鉴权失败仍要先发送正式协议约定的状态包。
+async fn finish_socket(mut sink: impl futures_util::Sink<Ws> + Unpin, rejected: Option<u32>) {
+    let _ = timeout(Duration::from_secs(2), async {
+        if let Some(seq) = rejected {
+            let status = empty(seq, Cmd::S2cAuth, Code::AuthFail);
+            let _ = sink.send(Ws::Binary(status.encode_to_vec().into())).await;
+        }
+        sink.close().await
+    })
+    .await;
+}
+
 pub(super) async fn run(mut socket: WebSocket, s: Server, ip: std::net::IpAddr) {
     let auth = timeout(Duration::from_secs(8), socket.recv()).await;
     let env = match auth {
         Ok(Some(Ok(Ws::Binary(bin)))) => Envelope::decode(bin).ok(),
+        Ok(Some(Ok(Ws::Close(_)))) => return finish_socket(socket, None).await,
         _ => None,
     };
     let seq = env.as_ref().map_or(0, |e| e.seq);
@@ -78,16 +92,7 @@ pub(super) async fn run(mut socket: WebSocket, s: Server, ip: std::net::IpAddr) 
         None
     };
     let Some((uid, name, guard)) = identity else {
-        let _ = timeout(
-            Duration::from_secs(2),
-            socket.send(Ws::Binary(
-                empty(seq, Cmd::S2cAuth, Code::AuthFail)
-                    .encode_to_vec()
-                    .into(),
-            )),
-        )
-        .await;
-        return;
+        return finish_socket(socket, Some(seq)).await;
     };
     let (peer, mut outgoing, mut closed) = Peer::from_address(uid, name, Some(ip));
     let (mut sink, mut stream) = socket.split();
@@ -111,18 +116,8 @@ pub(super) async fn run(mut socket: WebSocket, s: Server, ip: std::net::IpAddr) 
                 break;
             }
         }
-        if writer_peer.replaced() {
-            let _ = timeout(
-                Duration::from_secs(2),
-                sink.send(Ws::Binary(
-                    empty(0, Cmd::S2cAuth, Code::AuthFail)
-                        .encode_to_vec()
-                        .into(),
-                )),
-            )
-            .await;
-        }
         writer_peer.close();
+        finish_socket(sink, writer_peer.replaced().then_some(0)).await;
     });
     s.lobby.connect(peer.clone(), seq, guard).await;
     tracing::trace!(user_id = uid, "session authenticated");

@@ -6,6 +6,8 @@ use tokio_tungstenite::tungstenite::Message as Ws;
 const ADMIN: &str = "local_extensions_test";
 #[path = "dashboard.rs"]
 mod dashboard;
+#[path = "socket_close.rs"]
+mod socket_close;
 #[path = "spectators.rs"]
 mod spectators;
 struct Running {
