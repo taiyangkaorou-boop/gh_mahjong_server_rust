@@ -24,6 +24,105 @@ impl Envelope {
 mod tests {
     use super::*;
 
+    // 字节样本由正式客户端 v0.2.0 的 gbmj.proto 序列化。固定字节可发现双方同时改错字段号的问题。
+    fn official_wire<M: Message + Default + PartialEq + std::fmt::Debug>(
+        bytes: &[u8],
+        expected: M,
+    ) {
+        assert_eq!(M::decode(bytes).unwrap(), expected);
+        assert_eq!(expected.encode_to_vec(), bytes);
+    }
+
+    #[test]
+    fn official_requests_keep_sixteen_practice_and_room_chat_fields() {
+        official_wire(&[8, 1], C2sMatchJoin { sixteen: true });
+        official_wire(&[8, 3], C2sPracticeStart { bot_level: 3 });
+        official_wire(
+            &[24, 1],
+            C2sRoomCreate {
+                sixteen: true,
+                ..Default::default()
+            },
+        );
+        official_wire(
+            b"\x0a\x06001234\x10\x01",
+            C2sRoomJoin {
+                room_id: "001234".into(),
+                accept_sixteen: true,
+            },
+        );
+        official_wire(
+            &[10, 1, b'x', 16, 1],
+            C2sChat {
+                text: vec![b'x'],
+                room_only: true,
+            },
+        );
+        official_wire(
+            &[8, 1],
+            C2sGameSync {
+                include_waits: true,
+            },
+        );
+    }
+
+    #[test]
+    fn official_replies_keep_competition_waits_and_recovery_tags() {
+        let competition = Some(CompetitionView {
+            ranked: true,
+            hand: 5,
+            ..Default::default()
+        });
+        official_wire(
+            &[8, 1, 16, 1],
+            S2cMatchState {
+                queued: true,
+                sixteen: true,
+                ..Default::default()
+            },
+        );
+        official_wire(
+            &[74, 4, 16, 1, 24, 5],
+            S2cDeal {
+                competition: competition.clone(),
+                ..Default::default()
+            },
+        );
+        official_wire(
+            &[
+                154, 1, 4, 16, 1, 24, 5, 162, 1, 4, 16, 17, 24, 2, 168, 1, 81,
+            ],
+            S2cGameSnapshot {
+                competition: competition.clone(),
+                waits: vec![WaitHint {
+                    tile: 17,
+                    remaining: 2,
+                    ..Default::default()
+                }],
+                recovery_ms: 81,
+                ..Default::default()
+            },
+        );
+        official_wire(
+            &[72, 1, 82, 4, 16, 1, 24, 5, 88, 21, 96, 55, 104, 3],
+            S2cRoomState {
+                sixteen: true,
+                competition: competition.clone(),
+                next_hand_ms: 21,
+                recovery_ms: 55,
+                bot_level: 3,
+                ..Default::default()
+            },
+        );
+        official_wire(
+            &[74, 4, 16, 1, 24, 5],
+            S2cSettle {
+                competition,
+                ..Default::default()
+            },
+        );
+    }
+
     #[test]
     fn matches_legacy_chat_frame_in_both_directions() {
         // Go 的 TestEncodeDecodeRoundTrip 用 seq=7、C2S_CHAT 和字节串 "hi"。

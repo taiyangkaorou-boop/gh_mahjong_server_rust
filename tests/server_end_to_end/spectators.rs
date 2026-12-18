@@ -14,6 +14,105 @@ async fn watch(p: &mut Client, room_id: &str, mode: WatchMode) -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires a disposable GBMJ_TEST_DATABASE_URL"]
+async fn concealed_kong_and_supplement_are_private_after_real_room_recovery() -> Result<()> {
+    use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+    use sqlx::types::Json;
+
+    let _exclusive = SERVER.lock().await;
+    let s = Running::open().await?;
+    let mut owner = s.player().await?;
+    owner
+        .send(Cmd::C2sPracticeStart, &C2sPracticeStart { bot_level: 1 })
+        .await?;
+    let room = owner
+        .until(Cmd::S2cRoomState)
+        .await?
+        .decode_body::<S2cRoomState>()?;
+    owner.until(Cmd::S2cDeal).await?;
+    s.shutdown().await?;
+
+    // 只对隔离库内尚未行牌的测试桌重排原牌墙，把四张 0x11 固定在庄家的前四个发牌位置。
+    let pool = sqlx::PgPool::connect(&std::env::var("GBMJ_TEST_DATABASE_URL")?).await?;
+    let Json(mut wall): Json<Vec<u8>> = sqlx::query_scalar(
+        "SELECT header->'wall' FROM active_rooms WHERE room_id=$1 AND last_step=0",
+    )
+    .bind(&room.room_id)
+    .fetch_one(&pool)
+    .await?;
+    wall.sort_unstable();
+    wall.retain(|&v| v != 0x11);
+    ensure!(wall.len() == 140);
+    wall.shuffle(&mut StdRng::seed_from_u64(89));
+    for position in [0, 4, 8, 12] {
+        wall.insert(position, 0x11);
+    }
+    let changed = sqlx::query(
+        "UPDATE active_rooms SET header=jsonb_set(header,'{wall}',$2::jsonb)
+         WHERE room_id=$1 AND last_step=0",
+    )
+    .bind(&room.room_id)
+    .bind(Json(&wall))
+    .execute(&pool)
+    .await?;
+    ensure!(changed.rows_affected() == 1);
+    let s = Running::open().await?;
+    let mut owner = Client::connect(&s.base, owner.token).await?;
+    let mut viewer = s.player().await?;
+    watch(&mut viewer, &room.room_id, WatchMode::Live).await?;
+    viewer.until(Cmd::S2cWatchFrame).await?;
+    let before = sync_player(&mut owner).await?;
+    let kong = before
+        .legal_actions
+        .iter()
+        .find(|a| a.r#type() == ActionType::ActGangAn && a.tile == 0x11)
+        .context("concealed kong offered")?;
+    owner.send(Cmd::C2sAction, kong).await?;
+    let frame = viewer
+        .until(Cmd::S2cWatchFrame)
+        .await?
+        .decode_body::<S2cWatchFrame>()?;
+    for action in [ActionType::ActGangAn, ActionType::ActDraw] {
+        let e = frame
+            .events
+            .iter()
+            .find(|e| e.r#type() == action)
+            .context("public event")?;
+        ensure!(e.tile == 0 && e.tiles.is_empty());
+    }
+    let table = frame.board.context("public table")?;
+    let visible = &table.seats[0].melds[0];
+    ensure!(visible.r#type() == ActionType::ActGangAn && visible.tiles.is_empty());
+    let after = sync_player(&mut owner).await?;
+    ensure!(after.seats[0].melds[0].tiles == [0x11; 4] && after.drawn_tile != 0);
+    owner.act(ActionType::ActHu, after.turn_id, 0).await?;
+    let end = owner
+        .until(Cmd::S2cSettle)
+        .await?
+        .decode_body::<S2cSettle>()?;
+    let views: Vec<(i16, Json<Vec<ReplayFrame>>)> =
+        sqlx::query_as("SELECT seat,replay FROM match_seats WHERE match_id=$1")
+            .bind(&end.match_id)
+            .fetch_all(&pool)
+            .await?;
+    ensure!(views.len() == 4);
+    for (seat, Json(frames)) in views {
+        let mut found = false;
+        for frame in frames {
+            let e = Envelope::decode(frame.envelope.as_slice())?;
+            if e.cmd == Cmd::S2cGameEvent as i32
+                && e.decode_body::<S2cGameEvent>()?.r#type() == ActionType::ActGangAn
+            {
+                ensure!(frame.private_tile == (seat == 0).then_some(0x11));
+                found = true;
+            }
+        }
+        ensure!(found);
+    }
+    s.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable GBMJ_TEST_DATABASE_URL"]
 async fn live_view_is_public_and_never_grants_a_seat_or_replay() -> Result<()> {
     let _exclusive = SERVER.lock().await;
     let server = Running::open().await?;
