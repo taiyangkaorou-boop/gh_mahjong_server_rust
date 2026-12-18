@@ -1,4 +1,4 @@
-//! 一场四圈十六盘比赛。计分始终按初始参赛顺序，发牌时才投影到本盘的门风。
+//! 比赛按初始参赛顺序计分，发牌时投影到当盘门风。原版固定十六盘，新排位可选择一至四圈。
 use crate::proto::CompetitionView;
 use serde::{Deserialize, Serialize};
 
@@ -15,8 +15,15 @@ pub(crate) struct Competition {
     pub ranked: bool,
     pub players: [i64; 4],
     pub hand: u8,
+    // 零代表原版固定十六盘，保留旧存档和原客户端的编码。
+    #[serde(default, skip_serializing_if = "is_legacy")]
+    requested_hands: u8,
     totals: [i32; 4],
     pub settled: bool,
+}
+
+fn is_legacy(hands: &u8) -> bool {
+    *hands == 0
 }
 
 impl Competition {
@@ -26,8 +33,28 @@ impl Competition {
             ranked,
             players,
             hand: 1,
+            requested_hands: 0,
             totals: [0; 4],
             settled: false,
+        }
+    }
+
+    pub fn ranked(players: [i64; 4], hands: u8) -> Option<Self> {
+        if !matches!(hands, 4 | 8 | 16) {
+            return None;
+        }
+        let c = Self {
+            requested_hands: hands,
+            ..Self::new(players, true)
+        };
+        c.valid_progress().then_some(c)
+    }
+
+    pub fn total_hands(&self) -> u8 {
+        if self.requested_hands == 0 {
+            HANDS
+        } else {
+            self.requested_hands
         }
     }
 
@@ -46,12 +73,13 @@ impl Competition {
     }
 
     pub fn complete(&self) -> bool {
-        self.hand == HANDS && self.settled
+        self.hand == self.total_hands() && self.settled
     }
 
     /// 恢复时先核对盘号和原始阵容，再用盘号索引换座表。
     pub fn valid_progress(&self) -> bool {
-        (1..=HANDS).contains(&self.hand)
+        (self.requested_hands == 0 || self.ranked && matches!(self.requested_hands, 4 | 8 | 16))
+            && (1..=self.total_hands()).contains(&self.hand)
             && self.id.len() == 32
             && self.id.bytes().all(|b| b.is_ascii_hexdigit())
             && self
@@ -64,7 +92,7 @@ impl Competition {
     }
 
     pub fn advance(&mut self) -> bool {
-        if !self.settled || self.complete() {
+        if !self.settled || self.hand >= self.total_hands() {
             return false;
         }
         self.hand += 1;
@@ -74,7 +102,7 @@ impl Competition {
 
     pub fn settle(&mut self, scores: [i32; 4]) -> bool {
         if self.settled
-            || !(1..=HANDS).contains(&self.hand)
+            || !(1..=self.total_hands().min(HANDS)).contains(&self.hand)
             || scores.into_iter().map(i64::from).sum::<i64>() != 0
         {
             return false;
@@ -107,6 +135,7 @@ impl Competition {
             Vec::new()
         };
         CompetitionView {
+            total_hands: self.requested_hands.into(),
             id: self.id.clone(),
             ranked: self.ranked,
             hand: u32::from(self.hand),
@@ -122,6 +151,30 @@ impl Competition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_formats_finish_on_time_and_survive_serialization() {
+        let roster = [1, 2, 3, 4];
+        for n in [1, 2, 3, 5, 12, 17, 255] {
+            assert!(Competition::ranked(roster, n).is_none());
+        }
+        assert!(Competition::ranked([1, 1, 2, 3], 4).is_none());
+        assert!(Competition::ranked([1, -2, 3, 4], 4).is_none());
+        for hands in [4, 8, 16] {
+            let mut c = Competition::ranked(roster, hands).unwrap();
+            for n in 1..=hands {
+                c = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+                assert_eq!(c.view().total_hands, u32::from(hands));
+                assert!(c.settle([0; 4]));
+                assert_eq!(c.complete(), n == hands);
+                assert_eq!(c.view().standard_twelfths.is_empty(), n < hands);
+                assert_eq!(c.advance(), n < hands);
+            }
+        }
+        let legacy = Competition::new(roster, true);
+        assert_eq!(legacy.total_hands(), 16);
+        assert_eq!(legacy.view().total_hands, 0);
+    }
+
     #[test]
     fn each_player_deals_once_per_wind_and_keeps_own_score() {
         let mut c = Competition::new([11, 12, 13, 14], true);

@@ -4,6 +4,8 @@ mod client;
 mod dissolution;
 #[path = "server_end_to_end/personal.rs"]
 mod personal;
+#[path = "server_end_to_end/ranked.rs"]
+mod ranked;
 #[path = "server_end_to_end/settlement_queue.rs"]
 mod settlement_queue;
 #[path = "../examples/support/workload.rs"]

@@ -30,6 +30,15 @@ pub(super) struct Server {
     gm_token: Arc<str>,
 }
 
+async fn maintain_ranked(lobby: &Lobby) {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        lobby.match_ranked(std::time::Instant::now()).await;
+    }
+}
+
 async fn maintain_settlements(store: &Store) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -98,11 +107,14 @@ pub async fn serve(
     .with_graceful_shutdown(async move {
         tokio::pin!(shutdown);
         let retry = maintain_settlements(&store);
+        let ranked=maintain_ranked(&lobby);
+        tokio::pin!(ranked);
         tokio::pin!(retry);
         loop {
             tokio::select! {
                 _=&mut shutdown=>break,
                 _=&mut retry=>break,
+                _=&mut ranked=>break,
                 _=tokio::time::sleep(Duration::from_secs(5))=>{
                     if !matches!(tokio::time::timeout(Duration::from_secs(5),sqlx::Connection::ping(&mut lease)).await,Ok(Ok(()))){
                         tracing::error!("database ownership connection lost, stopping server");

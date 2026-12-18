@@ -110,6 +110,7 @@ impl Store {
             let previous = pending.competition.as_ref().ok_or_else(conflict)?;
             let view = c.view();
             if previous.ranked != c.ranked
+                || previous.total_hands != view.total_hands
                 || previous.complete
                 || view.players.iter().zip(&view.totals).any(|(uid, total)| {
                     previous
@@ -126,9 +127,10 @@ impl Store {
             return Ok(());
         }
         let rows = sqlx::query(
-            "SELECT h.match_id,h.hand,h.ranked,s.uid,s.total,m.score
+            "SELECT h.match_id,h.hand,h.ranked,s.uid,s.total,m.score,COALESCE(f.total_hands,16::smallint) AS total_hands
              FROM competition_hands h JOIN competition_scores s USING(match_id)
              JOIN match_seats m USING(match_id,uid)
+             LEFT JOIN competition_formats f USING(competition_id)
              WHERE h.competition_id=$1 AND h.hand >= $2",
         )
         .bind(&c.id)
@@ -148,6 +150,7 @@ impl Store {
                 .position(|&u| u == uid)
                 .ok_or_else(conflict)?;
             if row.try_get::<i16, _>("hand")? != i16::from(played)
+                || row.try_get::<i16, _>("total_hands")? != i16::from(c.total_hands())
                 || row.try_get::<bool, _>("ranked")? != c.ranked
                 || row.try_get::<i32, _>("total")? != view.totals[seat]
             {
@@ -293,13 +296,33 @@ impl Store {
         result: &S2cSettle,
     ) -> Result<(), sqlx::Error> {
         if let Some(v) = &result.competition {
+            let total = match v.total_hands {
+                0 => 16,
+                4 | 8 | 16 if v.ranked => v.total_hands,
+                _ => return Err(conflict()),
+            };
             if v.players != m.players
                 || v.totals.len() != 4
                 || v.ranks.len() != 4
-                || v.complete != (v.hand == 16)
-                || v.complete && v.standard_twelfths.len() != 4
+                || !(1..=total).contains(&v.hand)
+                || v.complete != (v.hand == total)
+                || v.standard_twelfths.len() != if v.complete { 4 } else { 0 }
             {
                 return Err(conflict());
+            }
+            if v.total_hands != 0 {
+                let row = sqlx::query(
+                    "INSERT INTO competition_formats AS f(competition_id,total_hands) VALUES($1,$2)
+                     ON CONFLICT(competition_id) DO UPDATE SET total_hands=f.total_hands
+                     WHERE f.total_hands=excluded.total_hands",
+                )
+                .bind(&v.id)
+                .bind(total as i16)
+                .execute(&mut *tx)
+                .await?;
+                if row.rows_affected() != 1 {
+                    return Err(conflict());
+                }
             }
             let ron = matches!(result.hu_kind, 2 | 3);
             let winner = m

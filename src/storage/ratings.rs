@@ -68,7 +68,8 @@ async fn rating_on(db: &mut PgConnection, uid: i64) -> Result<Rating, sqlx::Erro
                     sum(CASE WHEN s.total>other.total THEN 8 WHEN s.total<other.total THEN -8 ELSE 0 END) AS delta
              FROM competition_scores s JOIN competition_hands h USING(match_id)
              JOIN matches m USING(match_id) JOIN competition_scores other USING(match_id)
-             WHERE s.uid=$1 AND h.ranked AND h.hand=16 AND s.standard_twelfths IS NOT NULL
+             LEFT JOIN competition_formats f USING(competition_id)
+             WHERE s.uid=$1 AND h.ranked AND h.hand=COALESCE(f.total_hands,16) AND s.standard_twelfths IS NOT NULL
                AND NOT EXISTS(SELECT 1 FROM competition_dissolutions d WHERE d.competition_id=h.competition_id)
                AND h.hand=(SELECT count(*) FROM competition_hands k WHERE k.competition_id=h.competition_id AND k.ranked)
              GROUP BY h.competition_id,h.match_id,m.finished_at,s.placement

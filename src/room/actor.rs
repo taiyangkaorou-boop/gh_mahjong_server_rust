@@ -36,6 +36,7 @@ pub(crate) enum Command {
     Snapshot(u32, bool),
     Invite(Peer),
     Match([Peer; 4]),
+    Ranked([Peer; 4], u8),
     Practice(u32),
     Chat { room_only: bool, text: Vec<u8> },
 }
@@ -200,7 +201,10 @@ impl RoomHandle {
             mode: MatchMode::try_from(h.mode).map_err(|_| GameError::BadAction)?,
             free: Duration::from_secs(h.free_secs),
             reserve: Duration::from_secs(h.reserve_secs),
-            sixteen: h.competition.is_some(),
+            sixteen: h
+                .competition
+                .as_ref()
+                .is_some_and(|c| c.total_hands() == 16),
             competition: h.competition,
             between: result.map(|r| (now, r)),
             paused: None,
@@ -373,7 +377,7 @@ impl Room {
             return self.expire_vote(now).await;
         }
         if self.between.is_some() {
-            return self.start(MatchMode::Friend).await;
+            return self.start(MatchMode::Friend, None).await;
         }
         let r = self.game.as_ref().ok_or(Code::BadState)?;
         let time = r.time(now);
@@ -559,7 +563,7 @@ impl Room {
             ballot: self.encode_vote(Instant::now()),
         }
     }
-    async fn start(&mut self, requested: MatchMode) -> Result<(), Code> {
+    async fn start(&mut self, requested: MatchMode, ranked_hands: Option<u8>) -> Result<(), Code> {
         if self.game.is_some()
             || self.seats.contains(&0)
             || self.ready.contains(&false)
@@ -575,6 +579,8 @@ impl Room {
                 return Err(Code::BadState);
             }
             Some(c)
+        } else if let Some(hands) = ranked_hands {
+            Some(Competition::ranked(self.seats, hands).ok_or(Code::BadAction)?)
         } else {
             self.sixteen
                 .then(|| Competition::new(self.seats, requested == MatchMode::Ranked))
@@ -777,6 +783,10 @@ impl Room {
             return Err(Code::PermDenied);
         }
         let mut update = Update::none();
+        let ranked_hands = match &cmd {
+            Command::Ranked(_, hands) => Some(*hands),
+            _ => None,
+        };
         match cmd {
             Command::Join(p, accept_sixteen) => {
                 if self.sixteen && !accept_sixteen || self.ranked() {
@@ -877,7 +887,7 @@ impl Room {
             Command::Start => {
                 self.owner(uid)?;
                 self.waiting()?;
-                self.start(MatchMode::Friend).await?;
+                self.start(MatchMode::Friend, None).await?;
             }
             Command::Practice(level) => {
                 self.owner(uid)?;
@@ -890,9 +900,9 @@ impl Room {
                 self.fill_empty_seats()?;
                 self.practice_test = level == 0;
                 self.bot_level = level;
-                self.start(MatchMode::Practice).await?;
+                self.start(MatchMode::Practice, None).await?;
             }
-            Command::Match(peers) => {
+            Command::Match(peers) | Command::Ranked(peers, _) => {
                 self.owner(uid)?;
                 self.waiting()?;
                 for (s, p) in peers.into_iter().enumerate() {
@@ -900,11 +910,14 @@ impl Room {
                     self.members.insert(p.uid(), p);
                 }
                 self.ready = [true; 4];
-                self.start(if self.sixteen {
-                    MatchMode::Ranked
-                } else {
-                    MatchMode::Casual
-                })
+                self.start(
+                    if self.sixteen || ranked_hands.is_some() {
+                        MatchMode::Ranked
+                    } else {
+                        MatchMode::Casual
+                    },
+                    ranked_hands,
+                )
                 .await?;
             }
             Command::Invite(p) => {

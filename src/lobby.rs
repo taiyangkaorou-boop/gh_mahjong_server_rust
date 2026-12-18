@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Mutex;
+mod ranked;
 
 #[derive(Default)]
 struct Directory {
@@ -20,6 +21,7 @@ struct Directory {
     rooms: HashMap<String, RoomHandle>,
     membership: HashMap<i64, String>,
     queue: VecDeque<(i64, bool)>,
+    ranked: Vec<ranked::Entry>,
 }
 #[derive(Clone)]
 pub(crate) struct Lobby {
@@ -93,6 +95,9 @@ impl Lobby {
                 name: peer.name().to_owned(),
             },
         ));
+        if let Some(hands) = dir.ranked_hands(peer.uid()) {
+            peer.send(ranked::state(0, hands, true));
+        }
         if let Ok((id, room)) = Self::room(&dir, peer.uid()) {
             let reply = room
                 .enqueue(peer.clone(), Command::Online(peer.clone()))
@@ -131,6 +136,7 @@ impl Lobby {
         peer.close();
         dir.peers.remove(&peer.uid());
         dir.queue.retain(|&(id, _)| id != peer.uid());
+        dir.ranked.retain(|e| e.uid != peer.uid());
         if let Ok((id, room)) = Self::room(&dir, peer.uid()) {
             let reply = room.enqueue(peer.clone(), Command::Offline).await;
             drop(dir);
@@ -239,10 +245,7 @@ impl Lobby {
     ) -> Result<(), Code> {
         let mut dir = self.dir.lock().await;
         Self::prune(&mut dir);
-        if !Self::current(&dir, p)
-            || dir.membership.contains_key(&p.uid())
-            || dir.queue.iter().any(|&(uid, _)| uid == p.uid())
-        {
+        if !Self::current(&dir, p) || dir.membership.contains_key(&p.uid()) || dir.queued(p.uid()) {
             return Err(Code::BadState);
         }
         if practice.is_some_and(|level| level > 3) {
@@ -265,7 +268,7 @@ impl Lobby {
         let mut dir = self.dir.lock().await;
         if !Self::current(&dir, p)
             || dir.membership.get(&p.uid()).is_some_and(|old| old != id)
-            || dir.queue.iter().any(|&(uid, _)| uid == p.uid())
+            || dir.queued(p.uid())
         {
             return Err(Code::BadState);
         }
@@ -323,6 +326,14 @@ impl Lobby {
         if !Self::current(&dir, p) || dir.membership.contains_key(&uid) {
             return Err(Code::BadState);
         }
+        if let Some(hands) = dir.ranked_hands(uid) {
+            if join {
+                return Err(Code::BadState);
+            }
+            dir.ranked.retain(|e| e.uid != uid);
+            p.send(ranked::state(seq, hands, false));
+            return Ok(());
+        }
         if !join {
             dir.queue.retain(|&(id, _)| id != uid);
         } else if let Some(&(_, mode)) = dir.queue.iter().find(|&&(id, _)| id == uid) {
@@ -362,6 +373,7 @@ impl Lobby {
                         &S2cMatchState {
                             queued: false,
                             sixteen,
+                            ..Default::default()
                         },
                     ));
                 }
@@ -377,6 +389,7 @@ impl Lobby {
             &S2cMatchState {
                 queued: join,
                 sixteen,
+                ..Default::default()
             },
         ));
         Ok(())
@@ -442,6 +455,7 @@ impl Lobby {
         dir.peers.clear();
         dir.membership.clear();
         dir.queue.clear();
+        dir.ranked.clear();
         let rooms = std::mem::take(&mut dir.rooms);
         drop(dir);
         futures_util::future::join_all(rooms.values().map(RoomHandle::stop)).await;

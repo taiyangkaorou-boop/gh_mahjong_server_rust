@@ -28,6 +28,7 @@ enum Cmd {
   C2S_PRACTICE_START = 53;
   C2S_DISSOLVE = 57;
   S2C_DISSOLVE_STATE = 58;
+  C2S_RANKED_JOIN = 59;
   S2C_ROOM_STATE = 46;
   C2S_ACTION = 80;
   S2C_GAME_EVENT = 81;
@@ -142,8 +143,15 @@ message S2CDissolveState {
 
 // 扩展客户端主动使用这些命令。旧客户端继续使用手动建房与加房。
 message C2SMatchJoin { bool sixteen = 1; }
+// 使用独立命令选择按积分匹配的排位赛，合法盘数为 4、8、16。
+message C2SRankedJoin { uint32 total_hands = 1; }
 message C2SMatchCancel {}
-message S2CMatchState { bool queued = 1; bool sixteen = 2; }
+message S2CMatchState {
+  bool queued = 1;
+  bool sixteen = 2;
+  bool ranked = 3;        // 使用 C2S_RANKED_JOIN 排队
+  uint32 total_hands = 4;
+}
 message C2SGameSync { bool include_waits = 1; }
 
 // 数组都按本盘东南西北排列，跨盘请按 UID 对应到同一玩家。
@@ -156,6 +164,7 @@ message CompetitionView {
   repeated uint32 ranks = 6;
   bool complete = 7;
   repeated uint32 standard_twelfths = 8; // 仅最终结算，数值除以 12 得标准分
+  uint32 total_hands = 9; // 旧版比赛省略此项时为 16 盘
 }
 message WaitHint {
   uint32 discard = 1; // 0 为当前十三张的听口，否则表示打出此牌后

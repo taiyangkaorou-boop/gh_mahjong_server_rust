@@ -218,6 +218,19 @@ async fn dispatch(s: &Server, p: &Peer, e: &Envelope, limit: &mut ChatLimit) -> 
             let req = body::<C2sMatchJoin>(e)?;
             return s.lobby.matchmaking(p, true, e.seq, req.sixteen).await;
         }
+        Cmd::C2sRankedJoin => {
+            let req = body::<C2sRankedJoin>(e)?;
+            if !matches!(req.total_hands, 4 | 8 | 16) {
+                return Err(Code::BadAction);
+            }
+            let rating = s
+                .store
+                .rating(p.uid())
+                .await
+                .map_err(|_| Code::BadState)?
+                .rating;
+            return s.lobby.join_ranked(p, req.total_hands, rating, e.seq).await;
+        }
         Cmd::C2sMatchCancel => {
             body::<C2sMatchCancel>(e)?;
             return s.lobby.matchmaking(p, false, e.seq, false).await;

@@ -49,9 +49,10 @@ impl Store {
                 FROM match_seats s JOIN competition_hands h USING(match_id) JOIN matches m USING(match_id)
                 WHERE s.uid=$1 AND $1>0 AND ($2::text IS NULL OR h.competition_id=$2)
                 ORDER BY h.competition_id,h.hand DESC
-            ) SELECT h.*,d.competition_id IS NOT NULL AS dissolved,
+            ) SELECT h.*,d.competition_id IS NOT NULL AS dissolved,COALESCE(f.total_hands,16::smallint) AS total_hands,
                  a.players,a.totals,a.ranks,a.points
               FROM latest h LEFT JOIN competition_dissolutions d USING(competition_id)
+              LEFT JOIN competition_formats f USING(competition_id)
               CROSS JOIN LATERAL (
                 SELECT array_agg(s.uid ORDER BY s.seat) AS players,
                        array_agg(c.total ORDER BY s.seat) AS totals,
@@ -69,7 +70,7 @@ impl Store {
                     series_id: r.try_get("competition_id")?,
                     room_id: r.try_get("room_id")?,
                     ranked: r.try_get("ranked")?,
-                    total_hands: 16,
+                    total_hands: r.try_get("total_hands")?,
                     completed_hands: r.try_get("hand")?,
                     finished: table_points_x12.is_some(),
                     dissolved: r.try_get("dissolved")?,

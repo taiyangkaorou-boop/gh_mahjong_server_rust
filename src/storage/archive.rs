@@ -3,7 +3,9 @@ use super::{MatchSummary, ReplayFrame, Store, StoreError, token_hash};
 use sqlx::{Row, types::Json};
 
 const SHAREABLE:&str="(h.competition_id IS NULL OR EXISTS(
-    SELECT 1 FROM competition_hands last_hand WHERE last_hand.competition_id=h.competition_id AND last_hand.hand=16))";
+    SELECT 1 FROM competition_hands last_hand
+      LEFT JOIN competition_formats f USING(competition_id)
+      WHERE last_hand.competition_id=h.competition_id AND last_hand.hand=COALESCE(f.total_hands,16)))";
 
 impl Store {
     pub(crate) async fn archive(

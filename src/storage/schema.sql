@@ -153,3 +153,9 @@ CREATE TABLE IF NOT EXISTS match_modes (
     match_id TEXT PRIMARY KEY REFERENCES matches(match_id),
     mode SMALLINT NOT NULL CHECK (mode BETWEEN 1 AND 5)
 );
+
+-- 原版整场缺省十六盘，额外存储通过新队列选择的场长。
+CREATE TABLE IF NOT EXISTS competition_formats (
+    competition_id TEXT PRIMARY KEY,
+    total_hands SMALLINT NOT NULL CHECK (total_hands IN (4,8,16))
+);
