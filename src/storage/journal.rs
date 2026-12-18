@@ -671,7 +671,7 @@ mod tests {
                     );
                     let limited = crate::lobby::Lobby::new(crate::room::actor::Backend::Memory, 0);
                     assert!(limited.restore(&db).await.is_err());
-                    assert!(limited.admin_rooms().await.is_empty());
+                    assert!(limited.overview().await.rooms.is_empty());
                 }
                 if n < 16 {
                     assert_eq!(db.rating(users[0]).await?.rated_series, 0);

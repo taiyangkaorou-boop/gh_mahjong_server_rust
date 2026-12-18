@@ -132,15 +132,10 @@ impl Room {
         let Some(db) = self.backend.store() else {
             return Ok(Duration::ZERO);
         };
-        let hand = self
-            .game
-            .as_ref()
-            .map(|r| r.id.as_str())
-            .or_else(|| self.between.as_ref().map(|(_, r)| r.match_id.as_str()))
-            .ok_or(Code::BadState)?;
+        let hand = self.current_match().ok_or(Code::BadState)?;
         let payload = state.map(|s| s.encode_to_vec()).unwrap_or_default();
         let competition = self.competition.as_ref().map(|c| c.id.as_str());
-        durable(&self.id, hand, || {
+        durable(db, &self.id, hand, || {
             db.persist_vote(&self.id, hand, competition, &payload, passed)
         })
         .await?;

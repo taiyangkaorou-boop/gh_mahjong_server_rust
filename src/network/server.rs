@@ -7,6 +7,7 @@ use crate::{
     proto::Code,
     room::actor::Backend,
     storage::{Store, StoreError},
+    telemetry::operations::{Incident, IncidentKind},
 };
 use axum::{
     Json, Router,
@@ -28,6 +29,9 @@ pub(super) struct Server {
     pub lobby: Lobby,
     slots: Arc<Semaphore>,
     gm_token: Arc<str>,
+    started: std::time::Instant,
+    max_connections: usize,
+    restored: usize,
 }
 
 async fn maintain_ranked(lobby: &Lobby) {
@@ -43,6 +47,7 @@ async fn maintain_settlements(store: &Store) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if let Err(err) = store.retry_settlements(false).await {
+            store.incidents.push(IncidentKind::Queue, None, None);
             tracing::error!(error=%err,"settlement scan failed");
         }
     }
@@ -60,8 +65,11 @@ pub async fn serve(
     let mut lease = store.acquire_rooms().await?;
     let lobby = Lobby::new(Backend::Postgres(store.clone()), cfg.max_rooms);
     store.retry_settlements(true).await?;
-    lobby.restore(&store).await?;
+    let restored = lobby.restore(&store).await?;
     let state = Server {
+        restored,
+        started: std::time::Instant::now(),
+        max_connections: cfg.max_connections,
         store: store.clone(),
         lobby: lobby.clone(),
         slots: Arc::new(Semaphore::new(cfg.max_connections)),
@@ -95,6 +103,7 @@ pub async fn serve(
                 }),
             )
             .route("/gm/api/rooms", get(gm_rooms))
+            .route("/gm/api/overview", get(gm_overview))
             .route("/gm/api/reviews", get(reviews))
             .route("/gm/api/decision", post(decision))
             .route("/gm/api/addbot", post(add_bots));
@@ -301,7 +310,55 @@ async fn gm_rooms(
     if !gm_allowed(&s, &h, &q) {
         return failure(StatusCode::UNAUTHORIZED, "auth failed");
     }
-    Json(json!({"rooms":s.lobby.admin_rooms().await})).into_response()
+    let Ok(report) = tokio::time::timeout(Duration::from_secs(3), s.lobby.overview()).await else {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "lobby busy");
+    };
+    personal(
+        json!({"rooms":report.rooms,"room_count":report.room_count,"unavailable_rooms":report.unavailable_rooms}),
+    )
+}
+
+#[derive(serde::Serialize)]
+struct AdminOverview {
+    #[serde(flatten)]
+    lobby: crate::lobby::LobbyOverview,
+    connections: usize,
+    connection_limit: usize,
+    restored: usize,
+    uptime_sec: u64,
+    storage: Option<crate::storage::StorageHealth>,
+    incidents: Vec<Incident>,
+}
+
+/// 新接口只读请求头，避免把管理令牌放入查询串。存储探测失败仍可检查房间。
+async fn gm_overview(State(s): State<Server>, h: HeaderMap) -> Response {
+    if !gm_allowed(&s, &h, &HashMap::new()) {
+        return failure(StatusCode::UNAUTHORIZED, "auth failed");
+    }
+    let (lobby, storage) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3), s.lobby.overview()),
+        tokio::time::timeout(Duration::from_secs(2), s.store.storage_health())
+    );
+    let Ok(lobby) = lobby else {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "lobby busy");
+    };
+    let storage = storage.ok().and_then(Result::ok);
+    if storage.is_none() {
+        s.store
+            .incidents
+            .push(IncidentKind::StorageProbe, None, None);
+    }
+    personal(AdminOverview {
+        lobby,
+        storage,
+        connections: s
+            .max_connections
+            .saturating_sub(s.slots.available_permits()),
+        connection_limit: s.max_connections,
+        restored: s.restored,
+        uptime_sec: s.started.elapsed().as_secs(),
+        incidents: s.store.incidents.recent(),
+    })
 }
 async fn add_bots(
     State(s): State<Server>,

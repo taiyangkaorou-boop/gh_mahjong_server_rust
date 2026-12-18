@@ -251,6 +251,11 @@ impl Store {
             Ok(Err(e)) => tracing::warn!(match_id=id,error=%e,"settlement pending"),
             Err(_) => tracing::warn!(match_id = id, "settlement timed out"),
         }
+        self.incidents.push(
+            crate::telemetry::operations::IncidentKind::Settlement,
+            None,
+            Some(id),
+        );
         let backoff = sqlx::query(
             "UPDATE settlement_jobs SET attempts=attempts+1,
                next_try=now()+make_interval(secs=>1<<LEAST(6,attempts))

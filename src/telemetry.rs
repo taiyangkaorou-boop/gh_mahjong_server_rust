@@ -1,4 +1,5 @@
 //! 控制台和文件共用日志格式。按 UTC 日期轮转，保留当天和之前六天的日志。
+pub(crate) mod operations;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},

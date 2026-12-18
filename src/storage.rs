@@ -47,6 +47,16 @@ pub struct Store {
     password_slots: Arc<Semaphore>,
     policy: Policy,
     room_generation: i64,
+    pub(crate) incidents: crate::telemetry::operations::Incidents,
+}
+
+/// 同一数据库快照下的活动桌和未归档结算数量。
+#[derive(Serialize)]
+pub(crate) struct StorageHealth {
+    checkpoints: i64,
+    pending: i64,
+    retrying: i64,
+    oldest_pending_sec: i64,
 }
 
 /// 注册 WebSocket 时短暂持有会话行的共享锁，防止封禁恰好发生在鉴权与上线之间。
@@ -131,6 +141,23 @@ impl Store {
             password_slots: Arc::new(Semaphore::new(8)),
             policy: Policy::default(),
             room_generation: 0,
+            incidents: Default::default(),
+        })
+    }
+    pub(crate) async fn storage_health(&self) -> Result<StorageHealth, sqlx::Error> {
+        let (checkpoints, pending, retrying, oldest_pending_sec) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM active_rooms) AS checkpoints, count(*) AS pending,
+                count(*) FILTER (WHERE attempts>0) AS retrying,
+                greatest(0,extract(epoch FROM now()-min(created_at)))::bigint AS oldest_pending_sec
+             FROM settlement_jobs",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(StorageHealth {
+            checkpoints,
+            pending,
+            retrying,
+            oldest_pending_sec,
         })
     }
     pub(crate) fn with_policy(mut self, policy: Policy) -> Self {

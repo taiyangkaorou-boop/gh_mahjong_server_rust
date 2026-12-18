@@ -5,52 +5,105 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>国标麻将 GM</title>
   <style>
-    :root { --bg:#f4efe6; --card:#fffaf3; --ink:#2b2118; --muted:#7a6a58; --line:#e4d8c6; --ok:#2f7d4a; --bad:#b42318; --btn:#3d6b4f; }
+    :root { --bg:#f4f5f0; --card:#fff; --ink:#192f2a; --muted:#586b62; --line:#dce3db; --ok:#13644c; --bad:#aa331c; --btn:#11604c; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--ink); }
-    main { max-width: 1000px; margin: 0 auto; padding: 28px 16px 48px; }
-    h1 { font-size: 22px; margin: 0 0 6px; }
-    p.lead { margin: 0 0 22px; color: var(--muted); line-height: 1.5; }
-    section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin-bottom: 16px; }
-    h2 { font-size: 15px; margin: 0 0 12px; }
+    main { max-width: 1152px; margin: 0 auto; padding: 28px 18px 48px; font-variant-numeric:tabular-nums; }
+    header,.heading {display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 16px}
+    header {margin-bottom:22px}
+    header svg {background:var(--btn);border-radius:10px}
+    h1 {font-size:23px;margin:0;letter-spacing:.02em}
+    section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+    h2 { font-size: 17px; margin: 0 0 12px; }
+    .heading h2 {margin:0}
+    .heading small {margin-left:auto}
     label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
     input { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font-size: 16px; background: #fff; }
     .row { display: flex; gap: 8px; align-items: stretch; }
     .row input { flex: 1; }
     button { border: 0; border-radius: 8px; background: var(--btn); color: #fff; padding: 10px 16px; font-size: 15px; cursor: pointer; white-space: nowrap; }
     button:hover { filter: brightness(1.05); }
-    button.secondary { background: #6d5c4d; }
+    button.secondary { background: #e7eee9; color: var(--ink); }
+    :focus-visible {outline:3px solid #c68537;outline-offset:2px}
     table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); }
-    th { color: var(--muted); font-weight: 600; }
-    .empty { color: var(--muted); padding: 8px 0; }
+    th, td { text-align: left; padding: 11px 9px; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-weight: 600; background: #f4f7f4; white-space:nowrap; }
+    tr:hover {background:#f7faf6}
+    .empty { color: var(--muted); padding: 12px 0 0; font-size:14px; }
     .ok { color: var(--ok); }
     .bad { color: var(--bad); }
     pre { margin: 0; white-space: pre-wrap; word-break: break-all; font-size: 13px; line-height: 1.45; }
     .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
     .row {flex-wrap:wrap} .row input {min-width:130px}
     select {font:inherit;border-radius:8px;padding:7px;border:1px solid var(--line);background:white}
-    section {overflow:auto} td {overflow-wrap:anywhere;min-width:80px;max-width:350px}
+    section {overflow:auto} td {overflow-wrap:anywhere;min-width:76px;max-width:350px}
     td button {font-size:13px;margin:2px;padding:6px 9px}
     button.danger{background:var(--bad)} button:disabled {opacity:.5}
     small {display:block;line-height:1.6;color:var(--muted)}
-    #log {position:sticky;top:0;z-index:1;padding:10px 14px;background:var(--card);margin:8px 0}
+    #log {padding-top:10px}
+    #token {min-width:min(100%,240px)}
+    .auto {display:flex;align-items:center;gap:5px;margin:0}
+    .auto input {width:16px;height:16px;accent-color:var(--btn)}
+    #phase {font-size:14px}
+    #kind {margin-right:auto}
+    #rooms,#reviews,#bans,#history,#incidents {overflow:auto}
+    table,small+.row,.row+.row {margin-top:12px}
+    #metrics {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:#437567;border-radius:10px;overflow:hidden}
+    #metrics div {padding:16px 20px;background:#144e40;color:#dbece5;font-size:13px}
+    #metrics strong {display:block;font-size:27px;line-height:1.6;color:white}
+    #metrics small {color:#d4e5dc}
+    .summary {display:flex;gap:12px 24px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin-top:16px}
+    .summary b {color:var(--ink)}
+    #warning:not(:empty) {color:#864515;background:#fff3df;font-size:14px;padding:10px;margin-top:12px;border-radius:6px}
+    details {border-top:1px solid var(--line);margin-top:16px;padding-top:14px}
+    summary {cursor:pointer;font-size:14px;font-weight:600}
+    #rooms td:nth-child(4) {min-width:180px;line-height:1.65}
+    #rooms td:first-child {font-weight:600;color:var(--ok)}
+    #search {max-width:290px;margin-left:auto;font-size:14px}
+    @media(max-width:740px) {
+      main {padding:18px 12px} section {padding:14px}
+      #metrics {grid-template-columns:repeat(2,minmax(0,1fr))}
+      #metrics div {padding:12px} #metrics strong {font-size:23px}
+      #metrics small {font-size:12px}
+      #search {width:100%;max-width:none}
+      .heading {gap:8px}
+      .summary {gap:8px 14px}
+    }
   </style>
 </head>
 <body>
   <main>
-    <h1>国标麻将 GM</h1>
-    <p class="lead">管理房间和电脑玩家，复核举报与同桌异常。告警只供人工判断。</p>
+    <header>
+      <svg width="46" height="46" viewBox="0 0 46 46" aria-hidden="true">
+        <rect x="12" y="7" width="22" height="32" rx="4" fill="#f4f6ee"/>
+        <g fill="#156451"><circle cx="18.5" cy="15" r="2.7"/><circle cx="27.5" cy="31" r="2.7"/></g>
+        <circle cx="23" cy="23" r="3.2" fill="#bc472b"/>
+      </svg>
+      <div><h1>国标麻将 GM</h1><small>服务器运行与玩家管理</small></div>
+    </header>
     <section><label for="token">管理令牌</label><div class="row">
       <input id="token" type="password" placeholder="GBMJ_GM_TOKEN" autocomplete="off"/>
       <button id="refresh">刷新数据</button>
       <button class="secondary" id="clear">清除</button>
-    </div><div class="hint">令牌仅用于本页请求，关闭页面后需要重新填写。</div></section>
-    <pre id="log" role="status">输入管理令牌后刷新数据。</pre>
-    <section><h2>房间与电脑玩家</h2>
+    </div><pre id="log" role="status">令牌仅用于当前页面。输入后按回车或刷新数据。</pre></section>
+    <section id="overview" hidden>
+      <div class="heading"><h2>运行概览</h2><small id="updated"></small>
+        <label class="auto"><input type="checkbox" id="auto" checked/>每 10 秒刷新概览</label></div>
+      <div id="metrics"></div>
+      <div id="summary" class="summary"></div>
+      <div id="warning" role="status"></div>
+      <details id="alerts"><summary id="eventTitle">最近异常</summary><div id="incidents"></div></details>
+    </section>
+    <section><div class="heading"><h2>房间与电脑玩家</h2>
+      <input type="search" id="search" placeholder="搜索房号、局号、UID 或昵称" aria-label="搜索房间"/>
+      <select id="phase" aria-label="房间状态">
+        <option value="">全部状态</option><option value="waiting">等待开局</option><option value="playing">进行中</option>
+        <option value="between">盘间</option><option value="recovering">等待重连</option><option value="voting">解散投票</option>
+      </select></div>
       <div class="row"><input aria-label="房号" id="roomId" placeholder="6 位房号" maxlength="6"/>
       <select id="level" aria-label="电脑难度"><option value="1">简单</option><option selected value="2">普通</option><option value="3">困难</option></select>
       <button id="addBot">填充电脑</button></div>
+      <div class="hint" id="roomCount"></div>
       <div id="rooms"></div>
     </section>
     <section><h2>待复核</h2><small>同一网络可能来自同一家庭或代理。结合比赛记录确认后再处理。每页最多 100 条，按提交时间排列。</small>
@@ -75,14 +128,15 @@
     const $=id=>document.getElementById(id);
     const kinds={report:"玩家举报",same_ip:"同地址",same_table:"频繁同桌",one_way:"单向放铳",multi_login:"重复登录",
       ban:"封禁",unban:"解封",dismiss:"无需处罚"};
-    let selected=null;
-    let cursors=[0], nextCursor=0, requestId=0;
+    let selected=null,roomList=[],sessionId=0;
+    let cursors=[0], nextCursor=0, requestId=0, timer;
     function say(message,ok=false){$("log").textContent=message;$("log").className=ok?"ok":"bad";}
     function button(text,fn){
       const b=document.createElement("button");b.type="button";b.textContent=text;b.onclick=fn;return b;
     }
     function show(id,columns,rows){
       const box=$(id);box.replaceChildren();
+      box.classList.toggle("empty",!rows.length);
       if(!rows.length){box.textContent="暂无记录";return;}
       const table=document.createElement("table");
       for(const [i,values] of [columns,...rows].entries()){
@@ -96,13 +150,100 @@
       box.append(table);
     }
     const date=s=>new Date(s).toLocaleString();
+    const incidents={checkpoint:"存档失败",settlement:"结算待重试",queue:"任务扫描失败",
+      room_timer:"房间计时异常",rule:"规则引擎异常",storage_probe:"存储探测失败"};
+    const modes=["自建房","好友","休闲","练习","人机混合","排位"];
+    const phases=["等待开局","行牌中","等待响应","抢杠响应","已结束"];
+    const levels=["自动","简单","普通","困难"];
+    function duration(s){
+      if(s<60)return s+" 秒";
+      if(s<3600)return Math.floor(s/60)+" 分";
+      return Math.floor(s/3600)+" 小时 "+Math.floor(s/60)%60+" 分";
+    }
+    function drawOverview(d){
+      roomList=d.rooms;
+      drawRooms();
+      $("overview").hidden=d.online==null;
+      if($("overview").hidden)return;
+      const db=d.storage;
+      const watchers=d.rooms.reduce((n,r)=>n+r.spectators,0);
+      const waiting=d.casual_queue+d.competition_queue+d.ranked_queue;
+      $("metrics").replaceChildren();
+      for(const [title,value,detail] of [
+        ["在线玩家",d.online,"连接 "+d.connections+" / "+d.connection_limit],
+        ["房间数",d.room_count+" / "+d.room_limit,"已响应房间观战 "+watchers+" 人"],
+        ["等待匹配",waiting,"休闲 "+d.casual_queue+" · 16 盘 "+d.competition_queue+" · 排位 "+d.ranked_queue],
+        ["待归档",db?.pending??"未知",db?"重试 "+db.retrying+" · 最久 "+duration(db.oldest_pending_sec):"探测失败"]]){
+        const card=document.createElement("div"),number=document.createElement("strong"),note=document.createElement("small");
+        number.textContent=value;note.textContent=detail;card.append(title,number,note);$("metrics").append(card);
+      }
+      $("summary").replaceChildren();
+      for(const [title,value] of [["已运行",duration(d.uptime_sec)],["启动恢复",d.restored],["活动存档",db?.checkpoints??"未知"],["未响应房间",d.unavailable_rooms]]){
+        const entry=document.createElement("span"),number=document.createElement("b");
+        number.textContent=value;entry.append(title+" ",number);$("summary").append(entry);
+      }
+      $("updated").textContent="更新于 "+new Date().toLocaleTimeString();
+      $("warning").textContent=[!db&&"无法读取存储状态，请检查数据库连接。",
+        db?.retrying&&"有结算正在重试，请检查最近异常。",
+        d.unavailable_rooms&&"部分房间未在时限内响应，列表仅显示已响应房间。"].filter(Boolean).join(" ");
+      $("eventTitle").textContent="最近异常（"+d.incidents.length+" / 40）";
+      show("incidents",["时间","异常类型","房号","局号"],d.incidents.map(e=>[
+        date(e.at_ms),incidents[e.kind]??e.kind,e.room_id??"—",e.match_id??"—"]));
+    }
+    function drawRooms(){
+      const term=$("search").value.trim().toLowerCase();
+      const phase=$("phase").value;
+      const matches=r=>!phase||(phase==="voting"?r.dissolving:
+        phase===(r.recovery_ms?"recovering":r.next_hand_ms?"between":r.phase?"playing":"waiting"));
+      const list=roomList.filter(r=>matches(r)&&[r.room_id,r.owner,r.series_id,r.match_id,...r.seats.flatMap(s=>[s.uid,s.name])]
+        .some(value=>String(value??"").toLowerCase().includes(term)));
+      $("roomCount").textContent="显示 "+list.length+" / "+roomList.length+" 桌";
+      show("rooms",["房号","模式","状态","座位","观战","电脑","操作"],list.map(r=>{
+        const total=r.total_hands??(r.sixteen?16:1);
+        const mode=modes[r.mode]??(r.ranked?"计分赛":"好友");
+        const status=r.recovery_ms?"等待重连 "+Math.ceil(r.recovery_ms/1000)+" 秒":
+          r.next_hand_ms?"盘间 "+Math.ceil(r.next_hand_ms/1000)+" 秒":phases[r.phase]??"进行中";
+        const canFill=!r.recovery_ms&&!r.next_hand_ms&&!r.phase&&!r.sixteen&&r.seats.some(p=>!p.uid);
+        return [r.room_id,mode+(total>1?" · "+(r.hand||0)+"/"+total:""),status+(r.dissolving?" · 解散投票":""),
+          r.seats.map(s=>s.bot?s.name:s.uid?s.name+" ("+s.uid+")"+(s.online?"":" 离线"):"空").join(" · "),
+          (r.spectators??0)+" 人"+(r.delayed_spectators?" · 延迟 "+r.delayed_spectators:""),levels[r.bot_level]??"—",
+          canFill?button("填充电脑",()=>add(r.room_id)):"—"];
+      }));
+    }
     async function api(path,body){
       if(!$("token").value.trim())throw Error("请填写管理令牌");
-      const response=await fetch("/gm/api/"+path,{method:body?"POST":"GET",cache:"no-store",
+      const response=await fetch("/gm/api/"+path,{method:body?"POST":"GET",cache:"no-store",signal:AbortSignal.timeout(8000),
         headers:{"X-GM-Token":$("token").value.trim(),"Content-Type":"application/json"},
         body:body?JSON.stringify(body):undefined});
-      if(!response.ok)throw Error(response.status===401?"管理令牌无效":"操作失败，请检查房间、账号和复核状态 ("+response.status+")");
+      if(!response.ok){
+        const err=Error(response.status===401?"管理令牌无效":"操作失败，请检查房间、账号和复核状态 ("+response.status+")");
+        err.status=response.status;throw err;
+      }
       return response.json();
+    }
+    async function overview(id){
+      try{return await api("overview");}
+      catch(e){
+        if(id!==requestId)throw e;
+        return api("rooms");
+      }
+    }
+    // 自动更新不触碰人工复核中的表单、分页游标和选择状态。
+    function schedule(id){
+      clearTimeout(timer);
+      if(!$("auto").checked||$("overview").hidden||document.hidden)return;
+      timer=setTimeout(async()=>{
+        if(id!==requestId||document.hidden||!$("auto").checked)return;
+        try{
+          const data=await api("overview");
+          if(id===requestId)drawOverview(data);
+        }catch(e){
+          if(id!==requestId)return;
+          if(e.status===401){clearData();$("token").value="";say(e.message);return;}
+          $("warning").textContent="概览更新失败，当前显示上次读取的数据。";
+        }
+        if(id===requestId)schedule(id);
+      },10000);
     }
     function select(r,uid){
       selected=r;
@@ -113,19 +254,19 @@
     }
     async function refresh(success="数据已刷新"){
       const id=++requestId;
+      clearTimeout(timer);
       const params=new URLSearchParams({after:String(cursors.at(-1))});
       if($("kind").value)params.set("kind",$("kind").value);
       $("previous").disabled=$("next").disabled=true;
       try{
-        const [{rooms},data]=await Promise.all([api("rooms"),api("reviews?"+params)]);
+        const [state,reviews]=await Promise.allSettled([overview(id),api("reviews?"+params)]);
         if(id!==requestId)return;
+        if(state.status==="fulfilled")drawOverview(state.value);
+        if(reviews.status==="rejected")throw reviews.reason;
+        const data=reviews.value;
         nextCursor=data.more?data.reviews.at(-1).id:0;
         $("previous").disabled=cursors.length===1;
         $("next").disabled=!nextCursor;
-        show("rooms",["房号","模式","座位","操作"],rooms.map(r=>[r.room_id,r.sixteen?
-          (r.ranked?"计分赛":"好友赛")+" · "+r.hand+"/16":"单局",
-          r.seats.map(s=>s.uid?s.name+" ("+s.uid+")"+(s.online?"":" 离线"):"空").join(" · "),
-          r.recovery_ms?"等待重连":r.phase?"进行中":r.sixteen?"限真人":button("填充电脑",()=>add(r.room_id))]));
         show("reviews",["类型","相关 UID","详情","局号或时间标识","提交时间","操作"],data.reviews.map(r=>[
           kinds[r.kind],r.actor_name+" ("+r.actor+") → "+r.target_name+" ("+r.target+")",r.detail,r.context_id,date(r.created_at),
           button("复核",()=>select(r,r.target))]));
@@ -133,30 +274,52 @@
           b.name+" ("+b.uid+")",date(b.until_at),b.reason,button("管理",()=>select(null,b.uid))]));
         show("history",["时间","UID","操作","复核编号","理由"],data.history.map(a=>[
           date(a.created_at),a.target,kinds[a.kind],a.review_id??"手动",a.reason]));
+        if(state.status==="rejected")throw state.reason;
         say(success,true);
-      }catch(e){if(id===requestId)say(e.message);}
+      }catch(e){
+        if(id!==requestId)return;
+        if(e.status===401){clearData();$("token").value="";}
+        say(e.message);
+      }finally{if(id===requestId)schedule(id);}
     }
     async function add(id){
       if(!/^\d{6}$/.test(id))return say("请填写 6 位房号");
-      try{await api("addbot",{room_id:id,bot_level:Number($("level").value)});await refresh("已填充电脑");}catch(e){say(e.message);}
+      const session=sessionId;
+      try{await api("addbot",{room_id:id,bot_level:Number($("level").value)});if(session===sessionId)await refresh("已填充电脑");}
+      catch(e){if(session===sessionId)say(e.message);}
     }
     async function decide(action){
       const uid=Number($("uid").value),hours=Number($("hours").value),reason=$("reason").value.trim();
       if(!Number.isSafeInteger(uid)||uid<1||!reason)return say("请填写 UID 和处理理由");
       if(action==="ban"&&(!Number.isInteger(hours)||hours<1||hours>87600))return say("封禁时长应为 1 至 87600 小时");
       if(!confirm("确认对 UID "+uid+" 执行「"+kinds[action]+"」"+(action==="ban"?hours+" 小时":"")+"？"))return;
+      const session=sessionId;
       try{
         await api("decision",{uid,action,hours:action==="ban"?hours:0,reason,review_id:selected?.id});
+        if(session!==sessionId)return;
         select(null);await refresh("操作已记录");
-      }catch(e){say(e.message);}
+      }catch(e){if(session===sessionId)say(e.message);}
     }
     $("kind").onchange=()=>{cursors=[0];select(null);refresh();};
     $("previous").onclick=()=>{if(cursors.length>1)cursors.pop();select(null);refresh();};
     $("next").onclick=()=>{if(nextCursor)cursors.push(nextCursor);select(null);refresh();};
     $("refresh").onclick=()=>refresh();
     $("addBot").onclick=()=>add($("roomId").value.trim());
-    $("clear").onclick=()=>{requestId++;cursors=[0];nextCursor=0;$("previous").disabled=$("next").disabled=true;$("kind").value="";
-      $("token").value="";select(null);for(const id of ["rooms","reviews","bans","history"])$(id).replaceChildren();say("已清除",true);};
+    function clearData(){
+      clearTimeout(timer);
+      requestId++;sessionId++;cursors=[0];nextCursor=0;roomList=[];
+      $("previous").disabled=$("next").disabled=true;$("overview").hidden=true;
+      for(const id of ["kind","search","roomId","phase"])$(id).value="";
+      select(null);$("hours").value="24";$("level").value="2";
+      for(const id of ["rooms","reviews","bans","history","metrics","summary","updated","eventTitle","warning","incidents","roomCount"])$(id).replaceChildren();
+    }
+    $("token").oninput=()=>{clearData();$("log").textContent="按回车或刷新数据。";$("log").className="";};
+    $("token").onkeydown=e=>{if(e.key==="Enter")refresh();};
+    $("search").oninput=drawRooms;
+    $("phase").onchange=drawRooms;
+    $("auto").onchange=()=>schedule(requestId);
+    document.addEventListener("visibilitychange",()=>schedule(requestId));
+    $("clear").onclick=()=>{clearData();$("token").value="";say("已清除",true);};
     $("cancel").onclick=()=>select(null);
     for(const action of ["ban","unban","dismiss"])$(action).onclick=()=>decide(action);
   </script>

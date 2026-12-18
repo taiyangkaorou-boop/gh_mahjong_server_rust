@@ -29,6 +29,19 @@ pub(crate) struct Lobby {
     backend: Backend,
     max_rooms: usize,
 }
+/// 目录计数取自同一个快照，房间明细仅包含在时限内响应的桌。
+#[derive(serde::Serialize)]
+pub(crate) struct LobbyOverview {
+    online: usize,
+    casual_queue: usize,
+    competition_queue: usize,
+    ranked_queue: usize,
+    room_limit: usize,
+    pub room_count: usize,
+    pub unavailable_rooms: usize,
+    pub rooms: Vec<RoomView>,
+}
+
 impl Lobby {
     pub fn new(backend: Backend, max_rooms: usize) -> Self {
         Self {
@@ -38,7 +51,7 @@ impl Lobby {
         }
     }
     /// 恢复索引后才开始接受连接。错误日志需要人工检查，不能静默开一盘新牌。
-    pub async fn restore(&self, store: &crate::storage::Store) -> anyhow::Result<()> {
+    pub async fn restore(&self, store: &crate::storage::Store) -> anyhow::Result<usize> {
         let rows = store.journals().await?;
         anyhow::ensure!(
             rows.len() <= self.max_rooms,
@@ -69,10 +82,11 @@ impl Lobby {
         let mut dir = self.dir.lock().await;
         dir.membership = membership;
         let start = std::time::Instant::now();
+        let restored = prepared.len();
         for (id, room) in prepared {
             dir.rooms.insert(id, room.launch(start));
         }
-        Ok(())
+        Ok(restored)
     }
     pub async fn connect(&self, peer: Peer, seq: u32, guard: SessionGuard) {
         let mut dir = self.dir.lock().await;
@@ -155,23 +169,51 @@ impl Lobby {
         dir.rooms.retain(|_, r| !r.is_closed());
         dir.membership.retain(|_, id| dir.rooms.contains_key(id));
     }
-    pub async fn admin_rooms(&self) -> Vec<RoomView> {
-        let mut handles: Vec<_> = self
-            .dir
-            .lock()
-            .await
-            .rooms
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+    /// 查询期间不持有大厅索引锁。繁忙或关闭的房间只计入暂不可用数。
+    pub async fn overview(&self) -> LobbyOverview {
+        use futures_util::{StreamExt, stream};
+        let (mut handles, online, casual_queue, competition_queue, ranked_queue) = {
+            let dir = self.dir.lock().await;
+            (
+                dir.rooms
+                    .iter()
+                    .filter(|(_, r)| !r.is_closed())
+                    .map(|(id, r)| (id.clone(), r.clone()))
+                    .collect::<Vec<_>>(),
+                dir.peers.len(),
+                dir.queue.iter().filter(|(_, long)| !long).count(),
+                dir.queue.iter().filter(|(_, long)| *long).count(),
+                dir.ranked.len(),
+            )
+        };
+        let room_count = handles.len();
         handles.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut queries = stream::iter(handles)
+            .map(|(id, r)| async move {
+                (
+                    id,
+                    tokio::time::timeout(Duration::from_millis(500), r.admin(None)).await,
+                )
+            })
+            .buffer_unordered(32);
         let mut rooms = Vec::new();
-        for (_, r) in handles {
-            if let Ok(room) = r.admin(None).await {
-                rooms.push(room);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some((id, result))) = tokio::time::timeout_at(deadline, queries.next()).await {
+            if let Ok(Ok(room)) = result {
+                rooms.push((id, room));
             }
         }
-        rooms
+        rooms.sort_by(|a, b| a.0.cmp(&b.0));
+        LobbyOverview {
+            online,
+            casual_queue,
+            competition_queue,
+            ranked_queue,
+            room_limit: self.max_rooms,
+            room_count,
+            unavailable_rooms: room_count - rooms.len(),
+            rooms: rooms.into_iter().map(|(_, r)| r).collect(),
+        }
     }
     pub async fn add_bots(&self, id: &str, level: u32) -> Result<RoomView, Code> {
         let room = self

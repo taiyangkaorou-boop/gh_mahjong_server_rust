@@ -9,6 +9,7 @@ use crate::{
     network::peer::Peer,
     proto::*,
     storage::{MatchRecord, Store},
+    telemetry::operations::IncidentKind,
     tile::Tile,
 };
 use prost::Message;
@@ -89,6 +90,12 @@ pub(crate) struct RoomView {
     recovery_ms: u32,
     spectators: usize,
     delayed_spectators: usize,
+    total_hands: u8,
+    mode: i32,
+    match_id: Option<String>,
+    series_id: Option<String>,
+    next_hand_ms: u32,
+    dissolving: bool,
 }
 #[derive(serde::Serialize)]
 struct SeatView {
@@ -118,7 +125,7 @@ impl Backend {
 }
 
 // 同桌必须按顺序确认写入；其他房间仍独立推进。所有重试都沿用原始盘号和步骤号。
-async fn durable<F, Fut>(room: &str, id: &str, mut write: F) -> Result<(), Code>
+async fn durable<F, Fut>(db: &Store, room: &str, id: &str, mut write: F) -> Result<(), Code>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<(), sqlx::Error>>,
@@ -129,6 +136,8 @@ where
             Ok(()) => return Ok(()),
             Err(err) => {
                 error!(room_id=room,match_id=id,error=%err,"game persistence failed");
+                db.incidents
+                    .push(IncidentKind::Checkpoint, Some(room), Some(id));
                 if matches!(err, sqlx::Error::Protocol(_)) {
                     return Err(Code::BadState);
                 }
@@ -343,6 +352,9 @@ impl Room {
                     _=tokio::time::sleep_until(deadline.into())=>{
                         if let Err(e)=self.advance_timer(Instant::now()).await{
                             error!(room_id=%self.id,error=?e,"room timer failed");
+                            if let Some(db)=self.backend.store(){
+                                db.incidents.push(IncidentKind::RoomTimer,Some(&self.id),self.current_match());
+                            }
                             return;
                         }
                         if self.abandoned(){return;}
@@ -424,6 +436,12 @@ impl Room {
     fn abandoned(&self) -> bool {
         !self.locked() && self.members.keys().all(|u| self.offline.contains(u))
     }
+    fn current_match(&self) -> Option<&str> {
+        self.game
+            .as_ref()
+            .map(|r| r.id.as_str())
+            .or_else(|| self.between.as_ref().map(|(_, r)| r.match_id.as_str()))
+    }
     fn admin(&mut self, fill: Option<u32>) -> Result<RoomView, Code> {
         let mut added = 0;
         if let Some(level) = fill {
@@ -447,6 +465,15 @@ impl Room {
         Ok(RoomView {
             spectators,
             delayed_spectators,
+            total_hands: self
+                .competition
+                .as_ref()
+                .map_or(if self.sixteen { 16 } else { 1 }, Competition::total_hands),
+            mode: self.mode.into(),
+            match_id: self.current_match().map(str::to_owned),
+            series_id: self.competition.as_ref().map(|c| c.id.clone()),
+            next_hand_ms: st.next_hand_ms,
+            dissolving: self.ballot.is_some(),
             room_id: st.room_id,
             owner: st.owner,
             phase: st.phase,
@@ -644,7 +671,7 @@ impl Room {
         let (mut round, frames) = Round::open(&h, Instant::now()).map_err(|_| Code::BadState)?;
         if let Some(db) = self.backend.store() {
             let ips = seats.map(|uid| self.members.get(&uid).and_then(Peer::ip));
-            durable(&self.id, &h.id, || db.start_hand(&h, previous, ips)).await?;
+            durable(db, &self.id, &h.id, || db.start_hand(&h, previous, ips)).await?;
         }
         self.seats = seats;
         self.mode = mode;
@@ -694,6 +721,9 @@ impl Room {
         let mut frames=next.apply(seat,action,r.time(now)).map_err(|err|match err{
             GameError::NotYourTurn=>Code::PermDenied,
             GameError::Rules(ref e)=>{
+                if let Some(db)=self.backend.store(){
+                    db.incidents.push(IncidentKind::Rule,Some(&self.id),Some(&r.id));
+                }
                 error!(room_id=%self.id,match_id=%r.id,user_id=self.seats[seat],turn_id=r.game.turn(),error=%e,"rule evaluation failed");
                 Code::BadState
             },
@@ -736,7 +766,7 @@ impl Room {
                     fan: result.fan,
                     frames: r.final_frames(&frames, elapsed),
                 };
-                durable(&self.id, &record.id, || {
+                durable(db, &self.id, &record.id, || {
                     db.finish_hand(&record, result, between.as_ref())
                 })
                 .await?;
@@ -764,7 +794,7 @@ impl Room {
                     action: action.encode_to_vec(),
                 };
                 let ballot = self.encode_vote(now);
-                durable(&self.id, &r.id, || {
+                durable(db, &self.id, &r.id, || {
                     db.append_move(&r.id, r.step + 1, &entry, &ballot)
                 })
                 .await?;

@@ -4,6 +4,8 @@ use futures_util::StreamExt;
 use tokio_tungstenite::tungstenite::Message as Ws;
 
 const ADMIN: &str = "local_extensions_test";
+#[path = "dashboard.rs"]
+mod dashboard;
 #[path = "spectators.rs"]
 mod spectators;
 struct Running {
@@ -14,6 +16,9 @@ struct Running {
 }
 impl Running {
     async fn open() -> Result<Self> {
+        Self::configured(ADMIN).await
+    }
+    async fn configured(token: &str) -> Result<Self> {
         let url = std::env::var("GBMJ_TEST_DATABASE_URL")?;
         let listen = TcpListener::bind("127.0.0.1:0").await?;
         let base = listen.local_addr()?.to_string();
@@ -21,7 +26,7 @@ impl Running {
         let (stop, done) = oneshot::channel();
         let cfg = Config {
             database_url: url,
-            gm_token: ADMIN.into(),
+            gm_token: token.into(),
             ..Default::default()
         };
         let task = tokio::spawn(serve(listen, store, cfg, async {
