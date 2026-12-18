@@ -125,3 +125,21 @@ CREATE TABLE IF NOT EXISTS gm_actions (
     reason TEXT NOT NULL,
     review_id BIGINT REFERENCES reviews(id)
 );
+
+-- 通知玩家前先持久保存结算与本人视角。每场按盘号依次归档，重试保留原始编号和正文。
+CREATE TABLE IF NOT EXISTS settlement_jobs (
+    match_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    hand SMALLINT NOT NULL CHECK (hand BETWEEN 1 AND 16),
+    payload BYTEA NOT NULL,
+    digest BYTEA NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_try TIMESTAMPTZ NOT NULL DEFAULT now() + interval '1 second',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(group_id,hand)
+);
+CREATE INDEX IF NOT EXISTS settlement_due ON settlement_jobs(next_try,created_at);
+CREATE TABLE IF NOT EXISTS settlement_receipts (
+    match_id TEXT PRIMARY KEY REFERENCES matches(match_id),
+    digest BYTEA NOT NULL
+);

@@ -30,6 +30,15 @@ pub(super) struct Server {
     gm_token: Arc<str>,
 }
 
+async fn maintain_settlements(store: &Store) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Err(err) = store.retry_settlements(false).await {
+            tracing::error!(error=%err,"settlement scan failed");
+        }
+    }
+}
+
 /// 恢复活动牌局后接入玩家，退出前等待各房间最后一笔事务完成。
 pub async fn serve(
     listener: TcpListener,
@@ -41,9 +50,10 @@ pub async fn serve(
     let mut store = store.with_policy(cfg.policy);
     let mut lease = store.acquire_rooms().await?;
     let lobby = Lobby::new(Backend::Postgres(store.clone()), cfg.max_rooms);
+    store.retry_settlements(true).await?;
     lobby.restore(&store).await?;
     let state = Server {
-        store,
+        store: store.clone(),
         lobby: lobby.clone(),
         slots: Arc::new(Semaphore::new(cfg.max_connections)),
         gm_token: cfg.gm_token.trim().into(),
@@ -83,9 +93,12 @@ pub async fn serve(
     )
     .with_graceful_shutdown(async move {
         tokio::pin!(shutdown);
+        let retry = maintain_settlements(&store);
+        tokio::pin!(retry);
         loop {
             tokio::select! {
                 _=&mut shutdown=>break,
+                _=&mut retry=>break,
                 _=tokio::time::sleep(Duration::from_secs(5))=>{
                     if !matches!(tokio::time::timeout(Duration::from_secs(5),sqlx::Connection::ping(&mut lease)).await,Ok(Ok(()))){
                         tracing::error!("database ownership connection lost, stopping server");
@@ -95,6 +108,9 @@ pub async fn serve(
             }
         }
         lobby.close().await;
+        if !matches!(tokio::time::timeout(Duration::from_secs(5),store.retry_settlements(true)).await,Ok(Ok(()))) {
+            tracing::warn!("pending settlements retained for restart");
+        }
     })
     .await;
     result?;

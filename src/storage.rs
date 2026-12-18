@@ -6,6 +6,7 @@ use crate::{
 mod archive;
 mod journal;
 pub(crate) mod moderation;
+mod settlement;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -63,6 +64,7 @@ pub struct ReplayFrame {
     pub private_tile: Option<u8>,
 }
 /// 完整单局由一个事务入库；match_id 使后台重试幂等。
+#[derive(Serialize, Deserialize)]
 pub struct MatchRecord {
     pub id: String,
     pub room: String,

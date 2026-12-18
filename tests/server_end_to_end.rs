@@ -1,5 +1,7 @@
 #[path = "../examples/support/client.rs"]
 mod client;
+#[path = "server_end_to_end/settlement_queue.rs"]
+mod settlement_queue;
 #[path = "../examples/support/workload.rs"]
 mod workload;
 use anyhow::{Context, Result, ensure};

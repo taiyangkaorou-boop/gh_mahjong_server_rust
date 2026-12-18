@@ -18,7 +18,7 @@ pub(crate) struct Ranking {
     pub level: usize,
 }
 
-fn conflict() -> sqlx::Error {
+pub(super) fn conflict() -> sqlx::Error {
     sqlx::Error::Protocol("invalid or conflicting room journal".into())
 }
 
@@ -59,7 +59,7 @@ impl Store {
         Ok(conn)
     }
 
-    async fn verify_writer(&self, tx: &mut PgConnection) -> Result<(), sqlx::Error> {
+    pub(super) async fn verify_writer(&self, tx: &mut PgConnection) -> Result<(), sqlx::Error> {
         sqlx::query("SELECT 1 FROM room_writer WHERE generation=$1 FOR SHARE")
             .bind(self.room_generation)
             .fetch_optional(tx)
@@ -106,6 +106,25 @@ impl Store {
             return Ok(());
         };
         let played = if c.settled { c.hand } else { c.hand - 1 };
+        if let Some(pending) = self.pending_result(&c.id, played).await? {
+            let previous = pending.competition.as_ref().ok_or_else(conflict)?;
+            let view = c.view();
+            if previous.ranked != c.ranked
+                || previous.complete
+                || view.players.iter().zip(&view.totals).any(|(uid, total)| {
+                    previous
+                        .players
+                        .iter()
+                        .position(|p| p == uid)
+                        .and_then(|i| previous.totals.get(i))
+                        != Some(total)
+                })
+                || c.settled && h.intermission().map_err(|_| conflict())?.as_ref() != Some(&pending)
+            {
+                return Err(conflict());
+            }
+            return Ok(());
+        }
         let rows = sqlx::query(
             "SELECT h.match_id,h.hand,h.ranked,s.uid,s.total,m.score
              FROM competition_hands h JOIN competition_scores s USING(match_id)
@@ -214,82 +233,57 @@ impl Store {
         Ok(())
     }
 
-    /// 结算、段位、牌谱和清理活动日志共同提交，局间保留下一盘所需的名单与积分。
-    pub(crate) async fn finish_hand(
+    /// 在同一归档事务中记录比赛进度及达到阈值的复核项。
+    pub(super) async fn archive_competition(
         &self,
+        tx: &mut PgConnection,
         m: &MatchRecord,
         result: &S2cSettle,
-        between: Option<&Header>,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        self.verify_writer(&mut tx).await?;
-        if Self::insert_match(&mut tx, m).await? {
-            if let Some(v) = &result.competition {
-                if v.players != m.players
-                    || v.totals.len() != 4
-                    || v.ranks.len() != 4
-                    || v.complete != (v.hand == 16)
-                    || v.complete && v.standard_twelfths.len() != 4
-                    || v.complete == between.is_some()
-                {
-                    return Err(conflict());
-                }
-                let ron = matches!(result.hu_kind, 2 | 3);
-                let winner = m
-                    .players
-                    .get(result.winner as usize)
-                    .copied()
-                    .filter(|_| ron);
-                let source = m
-                    .players
-                    .get(result.discarder as usize)
-                    .copied()
-                    .filter(|_| ron);
-                sqlx::query("INSERT INTO competition_hands(match_id,competition_id,hand,ranked,winner,discarder) VALUES($1,$2,$3,$4,$5,$6)")
-                    .bind(&m.id).bind(&v.id).bind(v.hand as i16).bind(v.ranked).bind(winner).bind(source).execute(&mut *tx).await?;
-                for (s, uid) in m.players.iter().enumerate() {
-                    sqlx::query("INSERT INTO competition_scores(match_id,uid,total,placement,standard_twelfths) VALUES($1,$2,$3,$4,$5)")
-                        .bind(&m.id).bind(uid).bind(v.totals[s]).bind(v.ranks[s] as i16)
-                        .bind(v.standard_twelfths.get(s).map(|&n|n as i32)).execute(&mut *tx).await?;
-                }
-                if let (Some(actor), Some(target)) = (source, winner) {
-                    let count:i64=sqlx::query_scalar("SELECT count(*) FROM competition_hands WHERE competition_id=$1 AND discarder=$2 AND winner=$3")
-                        .bind(&v.id).bind(actor).bind(target).fetch_one(&mut *tx).await?;
-                    if count >= i64::from(self.policy.discards_per_game) {
-                        Self::alert(
-                            &mut tx,
-                            "one_way",
-                            actor,
-                            target,
-                            &v.id,
-                            &format!("同场向同一玩家放铳 {count} 次"),
-                        )
-                        .await?;
-                    }
-                }
-            }
-            let removed = sqlx::query("DELETE FROM active_rooms WHERE room_id=$1 AND match_id=$2")
-                .bind(&m.room)
-                .bind(&m.id)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            if removed != 1 {
+        if let Some(v) = &result.competition {
+            if v.players != m.players
+                || v.totals.len() != 4
+                || v.ranks.len() != 4
+                || v.complete != (v.hand == 16)
+                || v.complete && v.standard_twelfths.len() != 4
+            {
                 return Err(conflict());
             }
-            if let Some(h) = between {
-                h.intermission()
-                    .map_err(|_| conflict())?
-                    .ok_or_else(conflict)?;
-                sqlx::query("INSERT INTO active_rooms(room_id,match_id,header) VALUES($1,$2,$3)")
-                    .bind(&m.room)
-                    .bind(&m.id)
-                    .bind(Json(h))
-                    .execute(&mut *tx)
+            let ron = matches!(result.hu_kind, 2 | 3);
+            let winner = m
+                .players
+                .get(result.winner as usize)
+                .copied()
+                .filter(|_| ron);
+            let source = m
+                .players
+                .get(result.discarder as usize)
+                .copied()
+                .filter(|_| ron);
+            sqlx::query("INSERT INTO competition_hands(match_id,competition_id,hand,ranked,winner,discarder) VALUES($1,$2,$3,$4,$5,$6)")
+                    .bind(&m.id).bind(&v.id).bind(v.hand as i16).bind(v.ranked).bind(winner).bind(source).execute(&mut *tx).await?;
+            for (s, uid) in m.players.iter().enumerate() {
+                sqlx::query("INSERT INTO competition_scores(match_id,uid,total,placement,standard_twelfths) VALUES($1,$2,$3,$4,$5)")
+                        .bind(&m.id).bind(uid).bind(v.totals[s]).bind(v.ranks[s] as i16)
+                        .bind(v.standard_twelfths.get(s).map(|&n|n as i32)).execute(&mut *tx).await?;
+            }
+            if let (Some(actor), Some(target)) = (source, winner) {
+                let count:i64=sqlx::query_scalar("SELECT count(*) FROM competition_hands WHERE competition_id=$1 AND discarder=$2 AND winner=$3")
+                        .bind(&v.id).bind(actor).bind(target).fetch_one(&mut *tx).await?;
+                if count >= i64::from(self.policy.discards_per_game) {
+                    Self::alert(
+                        tx,
+                        "one_way",
+                        actor,
+                        target,
+                        &v.id,
+                        &format!("同场向同一玩家放铳 {count} 次"),
+                    )
                     .await?;
+                }
             }
         }
-        tx.commit().await
+        Ok(())
     }
 
     async fn alert(
@@ -527,7 +521,26 @@ mod tests {
                     scores,
                     hu_kind: 2,
                     fan: 10,
-                    frames: Default::default(),
+                    frames: std::array::from_fn(|seat| {
+                        use crate::proto::{Cmd, Code, Envelope, S2cDeal};
+                        use crate::storage::ReplayFrame;
+                        let deal = S2cDeal {
+                            seat: seat as u32,
+                            ..Default::default()
+                        };
+                        [
+                            Envelope::with_body(0, Cmd::S2cDeal, Code::Ok, &deal),
+                            Envelope::with_body(0, Cmd::S2cSettle, Code::Ok, &result),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(n, env)| ReplayFrame {
+                            at_ms: n as u64,
+                            envelope: env.encode_to_vec(),
+                            private_tile: None,
+                        })
+                        .collect()
+                    }),
                 };
                 h.wall.clear();
                 h.competition = Some(c.clone());
@@ -541,6 +554,14 @@ mod tests {
                 }
                 db.finish_hand(&record, &result, between).await?;
                 db.finish_hand(&record, &result, between).await?;
+                if n == 1 {
+                    let mut changed: MatchRecord =
+                        serde_json::from_value(serde_json::to_value(&record)?)?;
+                    for frames in &mut changed.frames {
+                        frames[1].at_ms += 1;
+                    }
+                    assert!(db.finish_hand(&changed, &result, between).await.is_err());
+                }
                 if n == 1 {
                     opening.clone_from(&record.id);
                     assert!(
