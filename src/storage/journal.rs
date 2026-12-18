@@ -42,6 +42,20 @@ impl Store {
         )
         .fetch_one(&mut conn)
         .await?;
+        // v0.2.0 没有单独的末步记录。在取得独占恢复权并隔离旧写入者之后只迁移一次，
+        // 常规重启绝不能按现存动作重算末步，否则会掩盖日志尾部丢失。
+        sqlx::query(
+            "DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='active_rooms'::regclass
+                               AND attname='last_step' AND NOT attisdropped) THEN
+                    ALTER TABLE active_rooms ADD COLUMN last_step INTEGER NOT NULL DEFAULT 0
+                        CHECK (last_step >= 0);
+                    UPDATE active_rooms r SET last_step=m.final_step
+                    FROM (SELECT match_id, max(step) AS final_step FROM active_moves GROUP BY match_id) m
+                    WHERE r.match_id=m.match_id;
+                END IF;
+             END $$"
+        ).execute(&mut conn).await?;
         Ok(conn)
     }
 
@@ -55,12 +69,13 @@ impl Store {
     }
 
     pub(crate) async fn journals(&self) -> Result<Vec<(Header, Vec<Move>)>, sqlx::Error> {
-        let rows: Vec<(String, String, Json<Header>)> =
-            sqlx::query_as("SELECT room_id,match_id,header FROM active_rooms ORDER BY room_id")
-                .fetch_all(&self.pool)
-                .await?;
+        let rows: Vec<(String, String, Json<Header>, i32)> = sqlx::query_as(
+            "SELECT room_id,match_id,header,last_step FROM active_rooms ORDER BY room_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let mut result = Vec::with_capacity(rows.len());
-        for (room, id, Json(h)) in rows {
+        for (room, id, Json(h), last_step) in rows {
             if h.room != room || h.id != id || h.validate().is_err() {
                 return Err(conflict());
             }
@@ -70,10 +85,11 @@ impl Store {
             .bind(&id)
             .fetch_all(&self.pool)
             .await?;
-            if moves
-                .iter()
-                .enumerate()
-                .any(|(i, (step, _))| *step != i as i32 + 1)
+            if usize::try_from(last_step).ok() != Some(moves.len())
+                || moves
+                    .iter()
+                    .enumerate()
+                    .any(|(i, (step, _))| *step != i as i32 + 1)
                 || !h.result.is_empty() && !moves.is_empty()
             {
                 return Err(conflict());
@@ -120,12 +136,34 @@ impl Store {
         step: i32,
         m: &Move,
     ) -> Result<(), sqlx::Error> {
-        // 校验与写入共用一条语句，避免为每个动作额外往返数据库。
-        let n=sqlx::query("INSERT INTO active_moves(match_id,step,action)
-                SELECT $1,$2,$3 FROM room_writer WHERE generation=$4 FOR SHARE
-                ON CONFLICT(match_id,step) DO UPDATE SET action=excluded.action WHERE active_moves.action=excluded.action")
-            .bind(id).bind(step).bind(Json(m)).bind(self.room_generation).execute(&self.pool).await?.rows_affected();
-        if n != 1 {
+        if step <= 0 {
+            return Err(conflict());
+        }
+        // 同一语句内确认写入权、连续步骤和动作，重试只比对原内容，不补写遗失的旧步。
+        let saved: bool = sqlx::query_scalar(
+            "WITH current_room AS (
+                SELECT r.match_id,r.last_step FROM active_rooms r CROSS JOIN room_writer w
+                WHERE r.match_id=$1 AND w.generation=$4 AND r.header->'result'='[]'::jsonb
+                FOR SHARE OF w FOR UPDATE OF r
+            ), appended AS (
+                INSERT INTO active_moves(match_id,step,action)
+                SELECT match_id,$2,$3 FROM current_room WHERE last_step=$2-1
+                ON CONFLICT DO NOTHING RETURNING match_id
+            ), progress AS (
+                UPDATE active_rooms r SET last_step=$2 FROM appended a
+                WHERE r.match_id=a.match_id RETURNING r.match_id
+            )
+            SELECT EXISTS(SELECT 1 FROM progress) OR EXISTS(
+                SELECT 1 FROM current_room r JOIN active_moves m USING(match_id)
+                WHERE r.last_step >= $2 AND m.step=$2 AND m.action=$3)",
+        )
+        .bind(id)
+        .bind(step)
+        .bind(Json(m))
+        .bind(self.room_generation)
+        .fetch_one(&self.pool)
+        .await?;
+        if !saved {
             return Err(conflict());
         }
         Ok(())
@@ -299,9 +337,62 @@ mod tests {
     use prost::Message;
     use std::time::Duration;
 
+    static WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    #[ignore = "requires a disposable GBMJ_TEST_DATABASE_URL"]
+    async fn checkpoint_detects_a_missing_tail_and_rejects_step_gaps() -> anyhow::Result<()> {
+        let _exclusive = WRITER.lock().await;
+        let mut db = Store::open(&std::env::var("GBMJ_TEST_DATABASE_URL")?).await?;
+        let _lease = db.acquire_rooms().await?;
+        let h = Header {
+            version: 1,
+            room: format!("{:06}", rand::random::<u32>() % 1_000_000),
+            owner: 1,
+            seats: [1, -1, -2, -3],
+            names: Default::default(),
+            free_secs: 10,
+            reserve_secs: 20,
+            practice_test: true,
+            bot_level: 0,
+            competition: None,
+            id: format!("{:032x}", rand::random::<u128>()),
+            wall: Game::shuffled_wall(&mut rand::rng())
+                .into_iter()
+                .map(Tile::wire)
+                .collect(),
+            result: vec![],
+        };
+        db.start_hand(&h, None, [None; 4]).await?;
+        let action = Move {
+            seat: 0,
+            elapsed: Duration::from_secs(1),
+            action: vec![8, 1, 16, 1],
+        };
+        db.append_move(&h.id, 1, &action).await?;
+        db.append_move(&h.id, 1, &action).await?;
+        let gap = db.append_move(&h.id, 3, &action).await;
+        sqlx::query("DELETE FROM active_moves WHERE match_id=$1")
+            .bind(&h.id)
+            .execute(&db.pool)
+            .await?;
+        let missing = db.journals().await;
+        sqlx::query("DELETE FROM active_rooms WHERE match_id=$1")
+            .bind(&h.id)
+            .execute(&db.pool)
+            .await?;
+        assert!(
+            missing.is_err(),
+            "the last acknowledged move disappeared silently"
+        );
+        assert!(gap.is_err(), "step 3 accepted without step 2");
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires a disposable GBMJ_TEST_DATABASE_URL"]
     async fn recovery_atomic_results_ranked_only_and_detects_pairs() -> anyhow::Result<()> {
+        let _exclusive = WRITER.lock().await;
         let mut db = Store::open(&std::env::var("GBMJ_TEST_DATABASE_URL")?).await?;
         let first = db.acquire_rooms().await?;
         assert!(db.acquire_rooms().await.is_err());

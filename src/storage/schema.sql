@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS room_writer (
 CREATE TABLE IF NOT EXISTS active_rooms (
     room_id TEXT PRIMARY KEY,
     match_id TEXT NOT NULL UNIQUE,
-    header JSONB NOT NULL
+    header JSONB NOT NULL,
+    last_step INTEGER NOT NULL DEFAULT 0 CHECK (last_step >= 0)
 );
 CREATE TABLE IF NOT EXISTS active_moves (
     match_id TEXT NOT NULL REFERENCES active_rooms(match_id) ON DELETE CASCADE,
