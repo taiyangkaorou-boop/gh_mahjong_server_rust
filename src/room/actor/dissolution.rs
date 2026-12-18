@@ -135,15 +135,16 @@ impl Room {
         let hand = self.current_match().ok_or(Code::BadState)?;
         let payload = state.map(|s| s.encode_to_vec()).unwrap_or_default();
         let competition = self.competition.as_ref().map(|c| c.id.as_str());
+        let elapsed = self.game.as_ref().map(|round| round.elapsed(now));
         durable(db, &self.id, hand, || {
-            db.persist_vote(&self.id, hand, competition, &payload, passed)
+            db.persist_vote(&self.id, hand, competition, &payload, passed, elapsed)
         })
         .await?;
         // 只排除等待写入的时间。投票不改变行牌窗口或下一盘的实际剩余时间。
         let committed = Instant::now();
         let wait = committed.saturating_duration_since(now);
-        if let Some(r) = &mut self.game {
-            r.checkpoint(r.elapsed(now), committed);
+        if let (Some(r), Some(elapsed)) = (&mut self.game, elapsed) {
+            r.checkpoint(elapsed, committed);
         }
         if let Some((end, _)) = &mut self.between {
             *end += wait;

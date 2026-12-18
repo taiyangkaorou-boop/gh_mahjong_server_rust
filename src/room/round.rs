@@ -8,6 +8,8 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+const MAX_HAND_ELAPSED: Duration = Duration::from_secs(7 * 86400);
+
 /// 每盘只持久化一次牌墙，绝不通过公开接口序列化此结构。
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Header {
@@ -30,6 +32,9 @@ pub(crate) struct Header {
     /// 旧版存档和没有进行中投票的桌均可缺省。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ballot: Vec<u8>,
+    /// 投票未产生牌局动作时，单独记录已确认的本盘时长。下一条动作会接替此进度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vote_elapsed: Option<Duration>,
 }
 impl Header {
     pub fn validate(&self) -> Result<(), GameError> {
@@ -79,7 +84,8 @@ impl Header {
             return Err(GameError::BadAction);
         }
         if self.result.is_empty() && self.wall.len() != 144
-            || !self.result.is_empty() && !self.wall.is_empty()
+            || !self.result.is_empty() && (!self.wall.is_empty() || self.vote_elapsed.is_some())
+            || self.vote_elapsed.is_some_and(|t| t > MAX_HAND_ELAPSED)
         {
             return Err(GameError::BadAction);
         }
@@ -168,7 +174,7 @@ impl Round {
     pub fn restore(h: &Header, moves: &[Move], now: Instant) -> Result<Self, GameError> {
         let (mut r, _) = Self::open(h, now)?;
         for m in moves {
-            if m.elapsed < r.elapsed || m.elapsed > Duration::from_secs(7 * 86400) {
+            if m.elapsed < r.elapsed || m.elapsed > MAX_HAND_ELAPSED {
                 return Err(GameError::BadAction);
             }
             let action =
@@ -181,6 +187,13 @@ impl Round {
             r.step += 1;
             r.elapsed = m.elapsed;
             r.record(&frames, m.elapsed);
+        }
+        if let Some(elapsed) = h.vote_elapsed {
+            if elapsed < r.elapsed {
+                return Err(GameError::BadAction);
+            }
+            // 只推进逻辑时钟，不生成虚构动作或向四份回放插入投票帧。
+            r.elapsed = elapsed;
         }
         Ok(r)
     }
@@ -248,8 +261,49 @@ mod tests {
                 .collect(),
             result: vec![],
             ballot: vec![],
+            vote_elapsed: None,
         }
     }
+    #[test]
+    fn vote_clock_is_monotone_and_restores_used_reserve_without_extra_replay_frames() {
+        let t = Instant::now();
+        let original = header();
+        let (round, _) = Round::open(&original, t).unwrap();
+        let at = Duration::from_millis(13_250);
+        let with_clock = |elapsed: Duration| {
+            let mut value = serde_json::to_value(&original).unwrap();
+            value["vote_elapsed"] = serde_json::to_value(elapsed).unwrap();
+            serde_json::from_value::<Header>(value).unwrap()
+        };
+        let later = t + Duration::from_secs(123);
+        let restored = Round::restore(&with_clock(at), &[], later).unwrap();
+        assert_eq!(restored.step, 0);
+        assert_eq!(
+            restored.frames.each_ref().map(Vec::len),
+            round.frames.each_ref().map(Vec::len)
+        );
+        assert_eq!(
+            restored.game.snapshot(0, restored.time(later)).unwrap(),
+            round.game.snapshot(0, t + at).unwrap()
+        );
+        let (seat, action) = round
+            .game
+            .automatic_action([true; 4], t + at)
+            .unwrap()
+            .unwrap();
+        let entry = Move {
+            seat,
+            action: action.encode_to_vec(),
+            elapsed: at,
+        };
+        assert!(
+            Round::restore(&with_clock(at - Duration::from_millis(1)), &[entry], later).is_err()
+        );
+        assert!(
+            Round::restore(&with_clock(Duration::from_secs(7 * 86400 + 1)), &[], later).is_err()
+        );
+    }
+
     #[test]
     fn database_delay_is_excluded_and_final_frames_do_not_mutate_live_replay() {
         let t = Instant::now();

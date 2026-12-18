@@ -23,6 +23,109 @@ async fn agree(p: &mut Client, id: &str) -> Result<S2cDissolveState> {
 
 #[tokio::test]
 #[ignore = "requires a disposable GBMJ_TEST_DATABASE_URL"]
+async fn acknowledged_vote_and_rejection_preserve_the_action_clock_across_process_kills()
+-> Result<()> {
+    let _exclusive = SERVER.lock().await;
+    let url = std::env::var("GBMJ_TEST_DATABASE_URL")?;
+    let base = TcpListener::bind("127.0.0.1:0")
+        .await?
+        .local_addr()?
+        .to_string();
+    let mut server = launch(&base, &url).await?;
+    let http = reqwest::Client::new();
+    let mut players = Vec::new();
+    for n in 0..4 {
+        let mut p =
+            Client::register(&http, &base, format!("tc{:08x}", rand::random::<u32>())).await?;
+        p.send(Cmd::C2sMatchJoin, &C2sMatchJoin::default()).await?;
+        if n < 3 {
+            p.until(Cmd::S2cMatchState).await?;
+        }
+        players.push(p);
+    }
+    let tokens = players.iter().map(|p| p.token.clone()).collect::<Vec<_>>();
+    let deal = players[0]
+        .until(Cmd::S2cDeal)
+        .await?
+        .decode_body::<S2cDeal>()?;
+    let mut id = String::new();
+    for reject in [false, true] {
+        // 用投票前后的两次快照夹住提交时刻，断言不依赖机器或数据库速度。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = sync_player(&mut players[0]).await?;
+        if reject {
+            players[1]
+                .send(
+                    Cmd::C2sDissolve,
+                    &C2sDissolve {
+                        vote_id: id.clone(),
+                        agree: Some(false),
+                    },
+                )
+                .await?;
+            let denied = players[1]
+                .until(Cmd::S2cDissolveState)
+                .await?
+                .decode_body::<S2cDissolveState>()?;
+            ensure!(denied.status() == DissolveStatus::Rejected);
+        } else {
+            id = agree(&mut players[0], "").await?.vote_id;
+        }
+        let after = sync_player(&mut players[0]).await?;
+        drop(server);
+        players.clear();
+        server = launch(&base, &url).await?;
+        for token in &tokens {
+            let mut p = Client::connect(&base, token.clone()).await?;
+            if players.is_empty() {
+                let state = p
+                    .until(Cmd::S2cRoomState)
+                    .await?
+                    .decode_body::<S2cRoomState>()?;
+                ensure!(state.dissolve.is_some() != reject);
+                let frozen = sync_player(&mut p).await?;
+                ensure!(
+                    frozen.recovery_ms > 0
+                        && frozen.legal_actions.is_empty()
+                        && frozen.turn_id == deal.turn_id
+                );
+                ensure!(
+                    (after.wait_ms..=before.wait_ms).contains(&frozen.wait_ms),
+                    "vote clock {} should be in [{},{}]",
+                    frozen.wait_ms,
+                    after.wait_ms,
+                    before.wait_ms
+                );
+            }
+            players.push(p);
+        }
+    }
+    players[0]
+        .act(
+            ActionType::ActDiscard,
+            deal.turn_id,
+            u32::from(deal.hand[0]),
+        )
+        .await?;
+    let after = sync_player(&mut players[0]).await?;
+    let pool = sqlx::PgPool::connect(&url).await?;
+    let (step, has_vote_clock): (i32, bool) = sqlx::query_as(
+        "SELECT last_step, header ? 'vote_elapsed' FROM active_rooms WHERE room_id=$1",
+    )
+    .bind(&after.room_id)
+    .fetch_one(&pool)
+    .await?;
+    ensure!(step == 1 && !has_vote_clock);
+    let close = agree(&mut players[0], "").await?;
+    for p in &mut players[1..] {
+        agree(p, &close.vote_id).await?;
+    }
+    players[0].until(Cmd::S2cRoomExit).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable GBMJ_TEST_DATABASE_URL"]
 async fn dissolution_before_first_settlement_leaves_no_history_and_releases_player() -> Result<()> {
     let _exclusive = SERVER.lock().await;
     let url = std::env::var("GBMJ_TEST_DATABASE_URL")?;
@@ -119,6 +222,9 @@ async fn unanimous_vote_survives_intermission_and_restart_keeps_one_unrated_hand
             .await?
             .decode_body::<S2cRoomState>()?;
         let restored = room.dissolve.context("restored vote")?;
+        if players.len() == 3 {
+            ensure!(room.recovery_ms == 0 && (1..=10_000).contains(&room.next_hand_ms));
+        }
         ensure!(
             restored.vote_id == vote.vote_id
                 && restored.agreed.len() == 2

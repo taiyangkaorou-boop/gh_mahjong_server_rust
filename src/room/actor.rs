@@ -620,6 +620,7 @@ impl Room {
             wall: vec![],
             result: vec![],
             ballot: self.encode_vote(Instant::now()),
+            vote_elapsed: None,
         }
     }
     async fn start(&mut self, requested: MatchMode, ranked_hands: Option<u8>) -> Result<(), Code> {

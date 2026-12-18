@@ -204,6 +204,7 @@ impl Store {
         competition: Option<&str>,
         ballot: &[u8],
         passed: bool,
+        elapsed: Option<std::time::Duration>,
     ) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         self.verify_writer(&mut tx).await?;
@@ -227,13 +228,14 @@ impl Store {
                 .await?;
         } else {
             let updated = sqlx::query(
-                "UPDATE active_rooms SET header=CASE WHEN $3::jsonb='[]'::jsonb
-                    THEN header-'ballot' ELSE jsonb_set(header,'{ballot}',$3) END
+                "UPDATE active_rooms SET header=header || jsonb_build_object(
+                    'ballot',$3::jsonb,'vote_elapsed',$4::jsonb)
                     WHERE room_id=$1 AND match_id=$2",
             )
             .bind(room)
             .bind(hand)
             .bind(Json(ballot))
+            .bind(elapsed.map(Json))
             .execute(&mut *tx)
             .await?;
             if updated.rows_affected() != 1 {
@@ -266,8 +268,9 @@ impl Store {
                 ON CONFLICT DO NOTHING RETURNING match_id
             ), progress AS (
                 UPDATE active_rooms r SET last_step=$2,
-                    header=CASE WHEN $5::jsonb IS NULL THEN r.header
-                                ELSE jsonb_set(r.header,'{ballot}',$5) END
+                    header=CASE WHEN $5::jsonb IS NOT NULL THEN jsonb_set(r.header-'vote_elapsed','{ballot}',$5)
+                                WHEN r.header ? 'vote_elapsed' THEN r.header-'vote_elapsed'
+                                ELSE r.header END
                 FROM appended a
                 WHERE r.match_id=a.match_id RETURNING r.match_id
             )
@@ -478,6 +481,7 @@ mod tests {
                 .collect(),
             result: vec![],
             ballot: vec![],
+            vote_elapsed: None,
         };
         db.start_hand(&h, None, [None; 4]).await?;
         let action = Move {
@@ -551,6 +555,7 @@ mod tests {
                         .collect(),
                     result: vec![],
                     ballot: vec![],
+                    vote_elapsed: None,
                 };
                 if n == 1 {
                     assert!(matches!(

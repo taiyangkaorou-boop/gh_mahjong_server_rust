@@ -246,6 +246,7 @@ mod tests {
                 .collect(),
             result: vec![],
             ballot: vec![],
+            vote_elapsed: None,
         };
         let room = RoomHandle::restore(Backend::Memory, header, &[])
             .unwrap()
