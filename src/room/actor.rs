@@ -19,11 +19,14 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
+mod dissolution;
+use dissolution::Ballot;
 
 pub(crate) enum Command {
     Join(Peer, bool),
     Sit(u32),
     Ready(bool),
+    Dissolve(C2sDissolve),
     Kick(i64),
     Start,
     Leave,
@@ -133,6 +136,9 @@ pub(crate) struct RestoredRoom(Room);
 impl RestoredRoom {
     pub fn launch(mut self, now: Instant) -> RoomHandle {
         self.0.paused = Some(now);
+        if let Some(vote) = &mut self.0.ballot {
+            vote.restart_wait(now);
+        }
         if let Some(round) = &mut self.0.game {
             round.resume(now);
         }
@@ -166,12 +172,14 @@ impl RoomHandle {
             competition: None,
             between: None,
             paused: None,
+            ballot: None,
             backend,
         })
     }
     pub fn restore(backend: Backend, h: Header, moves: &[Move]) -> Result<RestoredRoom, GameError> {
         let now = Instant::now();
         let result = h.intermission()?;
+        let ballot = Ballot::restore(&h.room, h.seats, &h.ballot, now)?;
         let game = if result.is_none() {
             Some(Round::restore(&h, moves, now)?)
         } else {
@@ -194,6 +202,7 @@ impl RoomHandle {
             competition: h.competition,
             between: result.map(|r| (now, r)),
             paused: None,
+            ballot,
             backend,
         }))
     }
@@ -274,6 +283,7 @@ struct Room {
     competition: Option<Competition>,
     between: Option<(Instant, S2cSettle)>,
     paused: Option<Instant>,
+    ballot: Option<Ballot>,
     backend: Backend,
 }
 
@@ -290,11 +300,15 @@ impl Room {
         if let Some(start) = self.paused {
             return Some(start + Duration::from_secs(RECOVERY_SECS));
         }
-        if let Some((end, _)) = &self.between {
-            return Some(*end);
-        }
         let auto = self.seats.map(|uid| uid < 0 || self.offline.contains(&uid));
-        self.game.as_ref()?.wakeup(auto, now)
+        [
+            self.between.as_ref().map(|(end, _)| *end),
+            self.game.as_ref().and_then(|r| r.wakeup(auto, now)),
+            self.ballot.as_ref().map(|v| v.deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
     async fn run(&mut self, mut rx: mpsc::Receiver<Request>) {
         loop {
@@ -335,6 +349,9 @@ impl Room {
         }
     }
     fn resume(&mut self, now: Instant) {
+        if let Some(vote) = &mut self.ballot {
+            vote.restart_wait(now);
+        }
         self.paused = None;
         if let Some(r) = &mut self.game {
             r.resume(now);
@@ -348,6 +365,9 @@ impl Room {
         if self.paused.is_some() {
             self.resume(now);
             return Ok(());
+        }
+        if self.ballot.as_ref().is_some_and(|v| v.deadline <= now) {
+            return self.expire_vote(now).await;
         }
         if self.between.is_some() {
             return self.start(false).await;
@@ -472,6 +492,7 @@ impl Room {
             competition: self.competition.as_ref().map(Competition::view),
             bot_level: self.bot_level,
             recovery_ms: self.recovery_ms(),
+            dissolve: self.vote_state(self.paused.unwrap_or_else(Instant::now)),
             next_hand_ms: if self.paused.is_some() {
                 0
             } else {
@@ -531,6 +552,7 @@ impl Room {
             id,
             wall: vec![],
             result: vec![],
+            ballot: self.encode_vote(Instant::now()),
         }
     }
     async fn start(&mut self, matched: bool) -> Result<(), Code> {
@@ -553,6 +575,7 @@ impl Room {
             self.sixteen.then(|| Competition::new(self.seats, matched))
         };
         let seats = competition.as_ref().map_or(self.seats, Competition::seats);
+        let since = Instant::now();
         let mut h = self.header(
             format!("{:032x}", rand::random::<u128>()),
             seats,
@@ -570,6 +593,7 @@ impl Room {
         self.seats = seats;
         self.competition = h.competition;
         self.between = None;
+        self.pause_vote_since(since);
         round.resume(Instant::now());
         tracing::info!(room_id=%self.id,match_id=%round.id,players=?seats,ranked=self.ranked(),"game started");
         self.game = Some(round);
@@ -647,11 +671,13 @@ impl Room {
             self.game = None;
             self.competition = competition;
             if between.is_some() {
+                self.pause_vote_since(now);
                 self.between = Some((
                     Instant::now() + Duration::from_secs(BREAK_SECS),
                     result.clone(),
                 ));
             } else {
+                self.finish_vote(DissolveStatus::Cancelled, 0);
                 self.ready = self.seats.map(|uid| uid < 0);
             }
             self.send_frames(frames);
@@ -663,11 +689,13 @@ impl Room {
                     elapsed,
                     action: action.encode_to_vec(),
                 };
+                let ballot = self.encode_vote(now);
                 durable(&self.id, &r.id, || {
-                    db.append_move(&r.id, r.step + 1, &entry)
+                    db.append_move(&r.id, r.step + 1, &entry, &ballot)
                 })
                 .await?;
             }
+            self.pause_vote_since(now);
             let r = self.game.as_mut().ok_or(Code::BadState)?;
             r.game = next;
             r.step += 1;
@@ -860,6 +888,7 @@ impl Room {
                 ));
             }
             Command::Snapshot(seq, waits) => self.snapshot(&peer, seq, waits)?,
+            Command::Dissolve(request) => return self.vote(uid, request, Instant::now()).await,
             Command::Action(act) => self.play(self.seat(uid)?, act, Instant::now()).await?,
             Command::Chat { room_only, text } => {
                 if self.ranked() && self.game.is_some() {

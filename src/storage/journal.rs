@@ -193,12 +193,60 @@ impl Store {
         tx.commit().await
     }
 
+    /// 投票只更新本盘私有存档。通过时保留已完成和已入队的盘，不凭空生成战绩。
+    pub(crate) async fn persist_vote(
+        &self,
+        room: &str,
+        hand: &str,
+        competition: Option<&str>,
+        ballot: &[u8],
+        passed: bool,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        self.verify_writer(&mut tx).await?;
+        if passed {
+            if let Some(id) = competition {
+                // 队列和归档共用一个读取快照，不会漏掉正在提交的第一盘。
+                sqlx::query(
+                    "INSERT INTO competition_dissolutions(competition_id)
+                    SELECT $1 WHERE EXISTS(SELECT 1 FROM competition_hands WHERE competition_id=$1)
+                        OR EXISTS(SELECT 1 FROM settlement_jobs WHERE group_id=$1)
+                    ON CONFLICT DO NOTHING",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query("DELETE FROM active_rooms WHERE room_id=$1 AND match_id=$2")
+                .bind(room)
+                .bind(hand)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            let updated = sqlx::query(
+                "UPDATE active_rooms SET header=CASE WHEN $3::jsonb='[]'::jsonb
+                    THEN header-'ballot' ELSE jsonb_set(header,'{ballot}',$3) END
+                    WHERE room_id=$1 AND match_id=$2",
+            )
+            .bind(room)
+            .bind(hand)
+            .bind(Json(ballot))
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                return Err(conflict());
+            }
+        }
+        tx.commit().await
+    }
+
     /// 相同的步骤只允许重试相同内容。提交结果不明确时，重试不会覆盖另一动作。
     pub(crate) async fn append_move(
         &self,
         id: &str,
         step: i32,
         m: &Move,
+        ballot: &[u8],
     ) -> Result<(), sqlx::Error> {
         if step <= 0 {
             return Err(conflict());
@@ -214,7 +262,10 @@ impl Store {
                 SELECT match_id,$2,$3 FROM current_room WHERE last_step=$2-1
                 ON CONFLICT DO NOTHING RETURNING match_id
             ), progress AS (
-                UPDATE active_rooms r SET last_step=$2 FROM appended a
+                UPDATE active_rooms r SET last_step=$2,
+                    header=CASE WHEN $5::jsonb IS NULL THEN r.header
+                                ELSE jsonb_set(r.header,'{ballot}',$5) END
+                FROM appended a
                 WHERE r.match_id=a.match_id RETURNING r.match_id
             )
             SELECT EXISTS(SELECT 1 FROM progress) OR EXISTS(
@@ -225,6 +276,7 @@ impl Store {
         .bind(step)
         .bind(Json(m))
         .bind(self.room_generation)
+        .bind((!ballot.is_empty()).then_some(Json(ballot)))
         .fetch_one(&self.pool)
         .await?;
         if !saved {
@@ -401,6 +453,7 @@ mod tests {
                 .map(Tile::wire)
                 .collect(),
             result: vec![],
+            ballot: vec![],
         };
         db.start_hand(&h, None, [None; 4]).await?;
         let action = Move {
@@ -408,9 +461,9 @@ mod tests {
             elapsed: Duration::from_secs(1),
             action: vec![8, 1, 16, 1],
         };
-        db.append_move(&h.id, 1, &action).await?;
-        db.append_move(&h.id, 1, &action).await?;
-        let gap = db.append_move(&h.id, 3, &action).await;
+        db.append_move(&h.id, 1, &action, &[]).await?;
+        db.append_move(&h.id, 1, &action, &[]).await?;
+        let gap = db.append_move(&h.id, 3, &action, &[]).await;
         sqlx::query("DELETE FROM active_moves WHERE match_id=$1")
             .bind(&h.id)
             .execute(&db.pool)
@@ -472,6 +525,7 @@ mod tests {
                         .map(Tile::wire)
                         .collect(),
                     result: vec![],
+                    ballot: vec![],
                 };
                 if n == 1 {
                     assert!(matches!(
@@ -487,11 +541,11 @@ mod tests {
                         action: vec![0],
                     };
                     assert!(matches!(
-                        stale.append_move(&h.id, 1, &step).await,
+                        stale.append_move(&h.id, 1, &step, &[]).await,
                         Err(sqlx::Error::Protocol(_))
                     ));
-                    db.append_move(&h.id, 1, &step).await?;
-                    db.append_move(&h.id, 1, &step).await?;
+                    db.append_move(&h.id, 1, &step, &[]).await?;
+                    db.append_move(&h.id, 1, &step, &[]).await?;
                     assert!(
                         db.journals()
                             .await?
@@ -499,7 +553,7 @@ mod tests {
                             .any(|(a, m)| a.id == h.id && *m == [step.clone()])
                     );
                     step.seat = 2;
-                    assert!(db.append_move(&h.id, 1, &step).await.is_err());
+                    assert!(db.append_move(&h.id, 1, &step, &[]).await.is_err());
                 }
                 let by_user = |uid| h.seats.iter().position(|&u| u == uid).unwrap() as u32;
                 let scores = h.seats.map(|u| if u == users[0] { 3 } else { -1 });

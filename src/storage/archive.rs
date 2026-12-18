@@ -15,7 +15,8 @@ impl Store {
         let sql=format!("SELECT m.match_id,m.room_id,m.hu_kind,m.fan,COALESCE(s.seat,0::smallint) AS seat,
             COALESCE(s.score,0) AS score,f.uid IS NOT NULL AS favorite,own.owner IS NOT NULL AS has_share,
             s.uid IS NULL AS shared, s.uid IS NOT NULL AND {SHAREABLE} AS can_share,
-            h.competition_id,h.hand,COALESCE(h.ranked,false) AS ranked,c.total,c.placement,c.standard_twelfths
+            h.competition_id,h.hand,COALESCE(h.ranked,false) AS ranked,c.total,c.placement,c.standard_twelfths,
+            EXISTS(SELECT 1 FROM competition_dissolutions d WHERE d.competition_id=h.competition_id) AS dissolved
             FROM matches m
             LEFT JOIN match_seats s ON s.match_id=m.match_id AND s.uid=$1
             LEFT JOIN replay_favorites f ON f.match_id=m.match_id AND f.uid=$1
@@ -46,6 +47,7 @@ impl Store {
                     shared: r.try_get("shared")?,
                     can_share: r.try_get("can_share")?,
                     competition_id: r.try_get("competition_id")?,
+                    dissolved: r.try_get("dissolved")?,
                     hand: r.try_get("hand")?,
                     ranked: r.try_get("ranked")?,
                     total: r.try_get("total")?,

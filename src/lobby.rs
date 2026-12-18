@@ -296,7 +296,10 @@ impl Lobby {
         }
         let (id, room) = Self::room(&dir, p.uid())?;
         // 保留同一房间成员事件的投递顺序，IO 确认不得阻塞其他桌。
-        if matches!(cmd, Command::Leave | Command::Kick(_)) {
+        if matches!(
+            cmd,
+            Command::Leave | Command::Kick(_) | Command::Dissolve(_)
+        ) {
             let rx = room.enqueue(p.clone(), cmd).await?;
             drop(dir);
             self.update(&id, &room, rx.await.map_err(|_| Code::NotFound)??)

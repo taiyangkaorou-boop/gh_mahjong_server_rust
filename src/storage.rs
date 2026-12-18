@@ -6,9 +6,11 @@ use crate::{
 mod archive;
 mod journal;
 pub(crate) mod moderation;
+mod series;
 mod settlement;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+pub use series::{SeriesDetail, SeriesHand, SeriesSummary};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::sync::Arc;
@@ -88,6 +90,7 @@ pub struct MatchSummary {
     pub shared: bool,
     pub can_share: bool,
     pub competition_id: Option<String>,
+    pub dissolved: bool,
     pub hand: Option<i16>,
     pub ranked: bool,
     pub total: Option<i32>,

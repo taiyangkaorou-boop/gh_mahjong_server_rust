@@ -25,6 +25,9 @@ pub(crate) struct Header {
     pub wall: Vec<u8>,
     /// 局间保留上盘结算，下一次发牌时替换。
     pub result: Vec<u8>,
+    /// 旧版存档和没有进行中投票的桌均可缺省。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ballot: Vec<u8>,
 }
 impl Header {
     pub fn validate(&self) -> Result<(), GameError> {
@@ -227,6 +230,7 @@ mod tests {
                 .map(Tile::wire)
                 .collect(),
             result: vec![],
+            ballot: vec![],
         }
     }
     #[test]

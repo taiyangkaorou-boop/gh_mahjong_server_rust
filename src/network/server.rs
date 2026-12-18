@@ -64,6 +64,8 @@ pub async fn serve(
         .route("/v1/login", post(login))
         .route("/ws", get(websocket))
         .route("/v1/matches", get(history))
+        .route("/v1/series", get(series_history))
+        .route("/v1/series/{id}", get(series_detail))
         .route("/v1/rankings", get(rankings))
         .route("/v1/reports", post(report))
         .route("/v1/shares", post(share))
@@ -195,6 +197,27 @@ async fn history(State(s): State<Server>, h: HeaderMap) -> Response {
     };
     match s.store.history(uid).await {
         Ok(list) => Json(list).into_response(),
+        Err(e) => internal(e),
+    }
+}
+async fn series_history(State(s): State<Server>, h: HeaderMap) -> Response {
+    let uid = match authorize(&s, &h).await {
+        Ok(uid) => uid,
+        Err(status) => return status.into_response(),
+    };
+    match s.store.series_history(uid).await {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal(e),
+    }
+}
+async fn series_detail(State(s): State<Server>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    let uid = match authorize(&s, &h).await {
+        Ok(uid) => uid,
+        Err(status) => return status.into_response(),
+    };
+    match s.store.series_detail(uid, &id).await {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => internal(e),
     }
 }

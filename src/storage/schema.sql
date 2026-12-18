@@ -143,3 +143,7 @@ CREATE TABLE IF NOT EXISTS settlement_receipts (
     match_id TEXT PRIMARY KEY REFERENCES matches(match_id),
     digest BYTEA NOT NULL
 );
+CREATE TABLE IF NOT EXISTS competition_dissolutions (
+    competition_id TEXT PRIMARY KEY,
+    dissolved_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
