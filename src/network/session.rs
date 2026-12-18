@@ -68,6 +68,21 @@ async fn finish_socket(mut sink: impl futures_util::Sink<Ws> + Unpin, rejected: 
     .await;
 }
 
+// 服务端主动结束会话时，写端发完 Close 仍须等对端确认。只读到关闭帧，
+// 期间不再分派业务消息，也不让无响应的连接无限占用名额。
+async fn wait_for_close_reply(
+    mut stream: impl futures_util::Stream<Item = Result<Ws, axum::Error>> + Unpin,
+) {
+    let _ = timeout(Duration::from_secs(2), async {
+        while let Some(Ok(frame)) = stream.next().await {
+            if matches!(frame, Ws::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 pub(super) async fn run(mut socket: WebSocket, s: Server, ip: std::net::IpAddr) {
     let auth = timeout(Duration::from_secs(8), socket.recv()).await;
     let env = match auth {
@@ -92,7 +107,9 @@ pub(super) async fn run(mut socket: WebSocket, s: Server, ip: std::net::IpAddr) 
         None
     };
     let Some((uid, name, guard)) = identity else {
-        return finish_socket(socket, Some(seq)).await;
+        let (sink, stream) = socket.split();
+        finish_socket(sink, Some(seq)).await;
+        return wait_for_close_reply(stream).await;
     };
     let (peer, mut outgoing, mut closed) = Peer::from_address(uid, name, Some(ip));
     let (mut sink, mut stream) = socket.split();
@@ -153,11 +170,19 @@ pub(super) async fn run(mut socket: WebSocket, s: Server, ip: std::net::IpAddr) 
         }
     }
     peer.close();
-    if s.lobby.disconnect(&peer).await {
-        tracing::trace!(user_id = uid, "session disconnected");
-        notify(&s, uid, false).await;
-    }
-    let _ = writer.await;
+    let leave = async {
+        if s.lobby.disconnect(&peer).await {
+            tracing::trace!(user_id = uid, "session disconnected");
+            notify(&s, uid, false).await;
+        }
+    };
+    let finish = async {
+        let _ = writer.await;
+        if peer.replaced() {
+            wait_for_close_reply(stream).await;
+        }
+    };
+    tokio::join!(leave, finish);
 }
 fn body<M: Message + Default>(env: &Envelope) -> Result<M, Code> {
     env.decode_body().map_err(|_| Code::BadAction)
