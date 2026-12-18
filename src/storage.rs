@@ -8,11 +8,13 @@ mod journal;
 pub(crate) mod moderation;
 mod series;
 mod settlement;
+mod stats;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 pub use series::{SeriesDetail, SeriesHand, SeriesSummary};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
+pub use stats::{HandStats, PlayerStats};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -81,6 +83,7 @@ pub struct MatchRecord {
 pub struct MatchSummary {
     pub match_id: String,
     pub room_id: String,
+    pub mode: i16,
     pub hu_kind: i32,
     pub fan: i32,
     pub seat: i16,

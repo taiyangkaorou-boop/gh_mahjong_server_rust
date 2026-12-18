@@ -147,3 +147,9 @@ CREATE TABLE IF NOT EXISTS competition_dissolutions (
     competition_id TEXT PRIMARY KEY,
     dissolved_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- 旧比赛可从 competition_hands 推导来源。给新单盘补充分类，无需改写旧战绩。
+CREATE TABLE IF NOT EXISTS match_modes (
+    match_id TEXT PRIMARY KEY REFERENCES matches(match_id),
+    mode SMALLINT NOT NULL CHECK (mode BETWEEN 1 AND 5)
+);

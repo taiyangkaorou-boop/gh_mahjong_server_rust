@@ -166,6 +166,7 @@ impl RoomHandle {
             game: None,
             practice_test: false,
             bot_level: 0,
+            mode: MatchMode::Unknown,
             free,
             reserve,
             sixteen,
@@ -196,6 +197,7 @@ impl RoomHandle {
             game,
             practice_test: h.practice_test,
             bot_level: h.bot_level,
+            mode: MatchMode::try_from(h.mode).map_err(|_| GameError::BadAction)?,
             free: Duration::from_secs(h.free_secs),
             reserve: Duration::from_secs(h.reserve_secs),
             sixteen: h.competition.is_some(),
@@ -277,6 +279,7 @@ struct Room {
     game: Option<Round>,
     practice_test: bool,
     bot_level: u32,
+    mode: MatchMode,
     free: Duration,
     reserve: Duration,
     sixteen: bool,
@@ -370,7 +373,7 @@ impl Room {
             return self.expire_vote(now).await;
         }
         if self.between.is_some() {
-            return self.start(false).await;
+            return self.start(MatchMode::Friend).await;
         }
         let r = self.game.as_ref().ok_or(Code::BadState)?;
         let time = r.time(now);
@@ -549,13 +552,14 @@ impl Room {
             practice_test: self.practice_test,
             bot_level: self.bot_level,
             competition,
+            mode: self.mode.into(),
             id,
             wall: vec![],
             result: vec![],
             ballot: self.encode_vote(Instant::now()),
         }
     }
-    async fn start(&mut self, matched: bool) -> Result<(), Code> {
+    async fn start(&mut self, requested: MatchMode) -> Result<(), Code> {
         if self.game.is_some()
             || self.seats.contains(&0)
             || self.ready.contains(&false)
@@ -572,7 +576,8 @@ impl Room {
             }
             Some(c)
         } else {
-            self.sixteen.then(|| Competition::new(self.seats, matched))
+            self.sixteen
+                .then(|| Competition::new(self.seats, requested == MatchMode::Ranked))
         };
         let seats = competition.as_ref().map_or(self.seats, Competition::seats);
         let since = Instant::now();
@@ -581,6 +586,23 @@ impl Room {
             seats,
             competition,
         );
+        // 匹配身份只在首次开局决定，换座续局沿用原比赛身份。手动再开不继承排位。
+        let mode = if let Some(c) = &h.competition {
+            if c.ranked {
+                MatchMode::Ranked
+            } else {
+                MatchMode::Friend
+            }
+        } else if requested == MatchMode::Practice
+            || self.practice_test && seats.iter().filter(|&&p| p < 0).count() == 3
+        {
+            MatchMode::Practice
+        } else if seats.iter().any(|&id| id < 0) {
+            MatchMode::Mixed
+        } else {
+            requested
+        };
+        h.mode = mode.into();
         h.wall = Game::shuffled_wall(&mut rand::rng())
             .into_iter()
             .map(Tile::wire)
@@ -591,6 +613,7 @@ impl Room {
             durable(&self.id, &h.id, || db.start_hand(&h, previous, ips)).await?;
         }
         self.seats = seats;
+        self.mode = mode;
         self.competition = h.competition;
         self.between = None;
         self.pause_vote_since(since);
@@ -640,6 +663,7 @@ impl Room {
                 result.competition = Some(c.view());
             }
             result.match_id.clone_from(&r.id);
+            result.mode = self.mode.into();
             for f in frames
                 .iter_mut()
                 .filter(|f| f.envelope.cmd == Cmd::S2cSettle as i32)
@@ -853,7 +877,7 @@ impl Room {
             Command::Start => {
                 self.owner(uid)?;
                 self.waiting()?;
-                self.start(false).await?;
+                self.start(MatchMode::Friend).await?;
             }
             Command::Practice(level) => {
                 self.owner(uid)?;
@@ -866,7 +890,7 @@ impl Room {
                 self.fill_empty_seats()?;
                 self.practice_test = level == 0;
                 self.bot_level = level;
-                self.start(false).await?;
+                self.start(MatchMode::Practice).await?;
             }
             Command::Match(peers) => {
                 self.owner(uid)?;
@@ -876,7 +900,12 @@ impl Room {
                     self.members.insert(p.uid(), p);
                 }
                 self.ready = [true; 4];
-                self.start(true).await?;
+                self.start(if self.sixteen {
+                    MatchMode::Ranked
+                } else {
+                    MatchMode::Casual
+                })
+                .await?;
             }
             Command::Invite(p) => {
                 self.waiting()?;

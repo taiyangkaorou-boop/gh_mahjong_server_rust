@@ -446,6 +446,7 @@ mod tests {
             reserve_secs: 20,
             practice_test: true,
             bot_level: 0,
+            mode: 0,
             competition: None,
             id: format!("{:032x}", rand::random::<u128>()),
             wall: Game::shuffled_wall(&mut rand::rng())
@@ -518,6 +519,7 @@ mod tests {
                     reserve_secs: 20,
                     practice_test: false,
                     bot_level: 0,
+                    mode: 0,
                     competition: Some(c.clone()),
                     id: format!("{:032x}", rand::random::<u128>()),
                     wall: Game::shuffled_wall(&mut rand::rng())
@@ -679,6 +681,19 @@ mod tests {
             assert!(db.share(users[0], &opening, false).await?.is_some());
         }
         let board = db.rankings(users[0]).await?;
+        let stats = db.player_stats(users[0]).await?;
+        assert_eq!(stats.overall.hands, 48);
+        assert_eq!((stats.completed_series, stats.first_places), (3, 3));
+        assert_eq!(stats.series_win_rate, 1.0);
+        assert_eq!(
+            stats
+                .by_mode
+                .iter()
+                .map(|s| (s.mode, s.hands))
+                .collect::<Vec<_>>(),
+            [(Some(1), 32), (Some(5), 16)]
+        );
+        assert_eq!(db.player_stats(users[1]).await?.first_places, 0);
         let leader = board.iter().find(|r| r.uid == users[0]).unwrap();
         assert_eq!(
             (leader.standard_twelfths, leader.games, leader.level),

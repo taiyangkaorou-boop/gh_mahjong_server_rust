@@ -691,6 +691,7 @@ impl Game {
                 hands: Vec::new(),
                 match_id: String::new(),
                 competition: None,
+                mode: MatchMode::Unknown.into(),
             },
             out,
         );

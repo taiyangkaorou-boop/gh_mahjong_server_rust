@@ -57,6 +57,16 @@ message Envelope {
   int32 code = 4;
 }
 
+// 旧单盘缺少可靠的来源信息时保留为未分类。
+enum MatchMode {
+  MATCH_MODE_UNKNOWN = 0;
+  MATCH_MODE_FRIEND = 1;
+  MATCH_MODE_CASUAL = 2;
+  MATCH_MODE_PRACTICE = 3;
+  MATCH_MODE_MIXED = 4;
+  MATCH_MODE_RANKED = 5;
+}
+
 enum ActionType {
   ACT_UNSPECIFIED = 0;
   ACT_PASS = 1;
@@ -260,4 +270,5 @@ message S2CSettle {
   uint32 discarder = 7;
   string match_id = 8; // 用于查询本人的已结束对局回放
   CompetitionView competition = 9;
+  MatchMode mode = 10;
 }

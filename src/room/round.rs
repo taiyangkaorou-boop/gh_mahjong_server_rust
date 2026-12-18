@@ -20,6 +20,8 @@ pub(crate) struct Header {
     pub reserve_secs: u64,
     pub practice_test: bool,
     pub bot_level: u32,
+    #[serde(default)]
+    pub mode: i32,
     pub competition: Option<Competition>,
     pub id: String,
     pub wall: Vec<u8>,
@@ -46,6 +48,20 @@ impl Header {
                 .enumerate()
                 .any(|(i, &uid)| uid == 0 || self.seats[..i].contains(&uid))
         {
+            return Err(GameError::BadAction);
+        }
+        let bots = self.seats.iter().filter(|&&p| p < 0).count();
+        let mode_valid = match MatchMode::try_from(self.mode).map_err(|_| GameError::BadAction)? {
+            MatchMode::Unknown => true,
+            MatchMode::Ranked => self.competition.as_ref().is_some_and(|c| c.ranked),
+            MatchMode::Friend => bots == 0 && self.competition.as_ref().is_none_or(|c| !c.ranked),
+            MatchMode::Casual => bots == 0 && self.competition.is_none(),
+            MatchMode::Practice => {
+                bots == 3 && self.competition.is_none() && self.seats.contains(&self.owner)
+            }
+            MatchMode::Mixed => bots > 0 && self.competition.is_none(),
+        };
+        if !mode_valid {
             return Err(GameError::BadAction);
         }
         if let Some(c) = &self.competition {
@@ -223,6 +239,7 @@ mod tests {
             reserve_secs: 20,
             practice_test: false,
             bot_level: 0,
+            mode: 0,
             competition: Some(Competition::new([1, 2, 3, 4], true)),
             id: "a".repeat(32),
             wall: Game::shuffled_wall(&mut StdRng::seed_from_u64(39))

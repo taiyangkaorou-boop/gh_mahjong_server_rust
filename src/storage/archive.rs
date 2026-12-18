@@ -16,12 +16,14 @@ impl Store {
             COALESCE(s.score,0) AS score,f.uid IS NOT NULL AS favorite,own.owner IS NOT NULL AS has_share,
             s.uid IS NULL AS shared, s.uid IS NOT NULL AND {SHAREABLE} AS can_share,
             h.competition_id,h.hand,COALESCE(h.ranked,false) AS ranked,c.total,c.placement,c.standard_twelfths,
+            COALESCE(mm.mode,CASE WHEN h.ranked THEN 5 WHEN h.hand IS NOT NULL THEN 1 ELSE 0 END)::smallint AS mode,
             EXISTS(SELECT 1 FROM competition_dissolutions d WHERE d.competition_id=h.competition_id) AS dissolved
             FROM matches m
             LEFT JOIN match_seats s ON s.match_id=m.match_id AND s.uid=$1
             LEFT JOIN replay_favorites f ON f.match_id=m.match_id AND f.uid=$1
             LEFT JOIN replay_shares own ON own.match_id=m.match_id AND own.owner=$1
             LEFT JOIN competition_hands h ON h.match_id=m.match_id
+            LEFT JOIN match_modes mm ON mm.match_id=m.match_id
             LEFT JOIN competition_scores c ON c.match_id=m.match_id AND c.uid=$1
             WHERE CASE WHEN $3::bytea IS NOT NULL THEN EXISTS(
                 SELECT 1 FROM replay_shares a WHERE a.code_hash=$3 AND a.match_id=m.match_id)
@@ -38,6 +40,7 @@ impl Store {
                 Ok(MatchSummary {
                     match_id: r.try_get("match_id")?,
                     room_id: r.try_get("room_id")?,
+                    mode: r.try_get("mode")?,
                     hu_kind: r.try_get("hu_kind")?,
                     fan: r.try_get("fan")?,
                     seat: r.try_get("seat")?,

@@ -165,6 +165,7 @@ impl Store {
             || opening.seats != m.players
             || opening.room != m.room
             || opening.id != m.id
+            || opening.mode != result.mode
             || between.is_some_and(|h| h.owner != opening.owner)
         {
             return Err(conflict());
@@ -227,6 +228,13 @@ impl Store {
             return Err(conflict());
         }
         self.archive_competition(&mut tx, &m, &result).await?;
+        if result.mode != 0 {
+            sqlx::query("INSERT INTO match_modes(match_id,mode) VALUES($1,$2)")
+                .bind(&m.id)
+                .bind(result.mode as i16)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("INSERT INTO settlement_receipts(match_id,digest) SELECT match_id,digest FROM settlement_jobs WHERE match_id=$1")
             .bind(id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM settlement_jobs WHERE match_id=$1")
