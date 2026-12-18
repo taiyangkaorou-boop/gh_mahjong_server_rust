@@ -320,7 +320,8 @@ async fn add_bots(
         return failure(StatusCode::BAD_REQUEST, "bad room_id");
     }
     let level = match data.get("bot_level") {
-        None => 2,
+        // 省略时沿用房主设定，未配置的普通桌仍默认普通档。
+        None => 0,
         Some(v) => match v.as_u64() {
             Some(n @ 1..=3) => n as u32,
             _ => return failure(StatusCode::BAD_REQUEST, "invalid bot level"),

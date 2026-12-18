@@ -2,6 +2,8 @@
 mod client;
 #[path = "server_end_to_end/dissolution.rs"]
 mod dissolution;
+#[path = "server_end_to_end/extensions.rs"]
+mod extensions;
 #[path = "server_end_to_end/personal.rs"]
 mod personal;
 #[path = "server_end_to_end/ranked.rs"]
@@ -136,6 +138,7 @@ async fn legacy_room_reconnect_bots_settlement_and_private_replay() -> Result<()
                 turn_sec: 120,
                 extra_sec: 300,
                 sixteen: false,
+                ..Default::default()
             },
         )
         .await?;

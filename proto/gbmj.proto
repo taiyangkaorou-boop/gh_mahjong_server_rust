@@ -29,6 +29,7 @@ enum Cmd {
   C2S_DISSOLVE = 57;
   S2C_DISSOLVE_STATE = 58;
   C2S_RANKED_JOIN = 59;
+  C2S_BOT_DIFFICULTY = 60;
   S2C_ROOM_STATE = 46;
   C2S_ACTION = 80;
   S2C_GAME_EVENT = 81;
@@ -105,11 +106,13 @@ message S2CFriendSync {
 
 // 0 保留原自动测试桌。1、2、3 分别为简单、普通、困难，真人自行操作。
 message C2SPracticeStart { uint32 bot_level = 1; }
+message C2SBotDifficulty { uint32 level = 1; } // 房主在单盘等待阶段选择，0 恢复默认
 
 message C2SRoomCreate {
   uint32 turn_sec = 1;  // 每回合免费决策秒数，0=服务器默认 10
   uint32 extra_sec = 2; // 每人整局储备秒数，0=服务器默认 20
   bool sixteen = 3; // 旧客户端省略时仍为单盘
+  uint32 bot_level = 4; // 1 简单、2 普通、3 困难。0 沿用自动配置
 }
 message C2SRoomJoin { string room_id = 1; bool accept_sixteen = 2; }
 message C2SRoomSit { uint32 seat = 1; }

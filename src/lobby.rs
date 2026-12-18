@@ -248,11 +248,18 @@ impl Lobby {
         if !Self::current(&dir, p) || dir.membership.contains_key(&p.uid()) || dir.queued(p.uid()) {
             return Err(Code::BadState);
         }
-        if practice.is_some_and(|level| level > 3) {
+        if practice.is_some_and(|level| level > 3)
+            || m.bot_level > 3
+            || (m.sixteen && m.bot_level != 0)
+        {
             return Err(Code::BadAction);
         }
         let (id, room) = self.new_room(&dir, p, m.turn_sec, m.extra_sec, m.sixteen)?;
-        let command = practice.map_or_else(|| Command::Online(p.clone()), Command::Practice);
+        let command = match practice {
+            Some(level) => Command::Practice(level),
+            None if m.bot_level != 0 => Command::BotDifficulty(m.bot_level),
+            None => Command::Online(p.clone()),
+        };
         dir.membership.insert(p.uid(), id.clone());
         dir.rooms.insert(id.clone(), room.clone());
         drop(dir);

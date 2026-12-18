@@ -237,6 +237,7 @@ async fn dispatch(s: &Server, p: &Peer, e: &Envelope, limit: &mut ChatLimit) -> 
         }
         Cmd::C2sRoomSit => Command::Sit(body::<C2sRoomSit>(e)?.seat),
         Cmd::C2sRoomReady => Command::Ready(body::<C2sRoomReady>(e)?.ready),
+        Cmd::C2sBotDifficulty => Command::BotDifficulty(body::<C2sBotDifficulty>(e)?.level),
         Cmd::C2sDissolve => Command::Dissolve(body(e)?),
         Cmd::C2sRoomKick => Command::Kick(body::<C2sRoomKick>(e)?.uid),
         Cmd::C2sRoomLeave => {

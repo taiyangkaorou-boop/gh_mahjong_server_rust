@@ -7,7 +7,12 @@ use crate::{
 use ActionType::*;
 
 fn tile(b: u8) -> Result<Tile, RuleError> {
-    Tile::try_from(u32::from(b)).map_err(|_| RuleError::InvalidHand)
+    let t = Tile::try_from(u32::from(b)).map_err(|_| RuleError::InvalidHand)?;
+    // 花牌单独记录，不能作为 34 种普通牌的下标。
+    if t.is_flower() {
+        return Err(RuleError::InvalidHand);
+    }
+    Ok(t)
 }
 
 /// 拆出本人立牌和副露，供听口计算与电脑策略共享。
@@ -16,6 +21,13 @@ pub(super) fn own_hand(view: &S2cGameSnapshot) -> Result<(Vec<Tile>, Vec<Meld>),
         .seats
         .get(view.seat as usize)
         .ok_or(RuleError::InvalidHand)?;
+    if view.seats.len() != 4
+        || view.hand.len() > 14
+        || own.melds.len() > 4
+        || !(0x41..=0x44).contains(&view.wind)
+    {
+        return Err(RuleError::InvalidHand);
+    }
     let hand = view
         .hand
         .iter()
@@ -44,19 +56,24 @@ pub(super) fn own_hand(view: &S2cGameSnapshot) -> Result<(Vec<Tile>, Vec<Meld>),
 
 /// 只报告常规条件下达到起和门槛的摸、和方式；海底、杠上等由实际窗口裁定。
 pub(super) fn hints(view: &S2cGameSnapshot) -> Result<Vec<WaitHint>, RuleError> {
-    if view.seats.len() != 4 || !(0x41..=0x44).contains(&view.wind) {
-        return Err(RuleError::InvalidHand);
-    }
     let (hand, melds) = own_hand(view)?;
     let mut public = [0u8; 256];
     let mut known = [0u8; 256];
+    let mut observe = |b: u8, visible: bool| -> Result<(), RuleError> {
+        let i = usize::from(tile(b)?.wire());
+        if known[i] >= 4 {
+            return Err(RuleError::InvalidHand);
+        }
+        known[i] += 1;
+        public[i] += u8::from(visible);
+        Ok(())
+    };
     for &b in &view.hand {
-        known[b as usize] += 1;
+        observe(b, false)?;
     }
     for (s, seat) in view.seats.iter().enumerate() {
         for &b in &seat.discards {
-            public[b as usize] += 1;
-            known[b as usize] += 1;
+            observe(b, true)?;
         }
         for m in &seat.melds {
             let concealed = m.r#type == ActGangAn as i32;
@@ -64,18 +81,16 @@ pub(super) fn hints(view: &S2cGameSnapshot) -> Result<Vec<WaitHint>, RuleError> 
                 continue;
             }
             for &b in &m.tiles {
-                known[b as usize] += 1;
-                if !concealed {
-                    public[b as usize] += 1;
-                }
+                observe(b, !concealed)?;
             }
         }
     }
     // 抢杠窗口中第四张已亮出，副露尚保留为碰。
     if view.phase == 3 && view.offered_tile != 0 {
-        let b = usize::try_from(view.offered_tile).map_err(|_| RuleError::InvalidHand)?;
-        *known.get_mut(b).ok_or(RuleError::InvalidHand)? += 1;
-        public[b] += 1;
+        observe(
+            u8::try_from(view.offered_tile).map_err(|_| RuleError::InvalidHand)?,
+            true,
+        )?;
     }
     let mut discards = match hand.len() + 3 * melds.len() {
         13 => vec![0],
@@ -152,6 +167,17 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn hints_reject_five_visible_copies_and_malformed_discard_values() {
+        let mut view = ready();
+        view.seats[2].discards = vec![0x41; 4];
+        assert!(hints(&view).is_err());
+        view.seats[2].discards = vec![0xff];
+        assert!(hints(&view).is_err());
+        view.seats[2].discards = vec![0x42; 256];
+        assert!(hints(&view).is_err());
+    }
+
     #[test]
     fn unseen_count_ignores_hidden_information_and_counts_a_discard_once() {
         let mut v = ready();

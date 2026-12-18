@@ -38,6 +38,7 @@ pub(crate) enum Command {
     Match([Peer; 4]),
     Ranked([Peer; 4], u8),
     Practice(u32),
+    BotDifficulty(u32),
     Chat { room_only: bool, text: Vec<u8> },
 }
 pub(crate) struct Update {
@@ -407,14 +408,18 @@ impl Room {
         let mut added = 0;
         if let Some(level) = fill {
             self.waiting()?;
-            if self.sixteen || !(1..=3).contains(&level) {
+            if self.sixteen || level > 3 {
                 return Err(Code::BadState);
             }
             added = self.fill_empty_seats()?;
             if added == 0 {
                 return Err(Code::RoomFull);
             }
-            self.bot_level = level;
+            self.bot_level = match (level, self.bot_level) {
+                (0, 0) => 2,
+                (0, configured) => configured,
+                (explicit, _) => explicit,
+            };
             self.broadcast();
         }
         let st = self.state(String::new());
@@ -889,6 +894,22 @@ impl Room {
                 self.waiting()?;
                 self.start(MatchMode::Friend, None).await?;
             }
+            Command::BotDifficulty(level) => {
+                self.owner(uid)?;
+                self.waiting()?;
+                if self.sixteen {
+                    return Err(Code::BadState);
+                }
+                if level > 3 {
+                    return Err(Code::BadAction);
+                }
+                self.bot_level = if level == 0 && self.seats.iter().any(|&p| p < 0) {
+                    if self.practice_test { 1 } else { 2 }
+                } else {
+                    level
+                };
+                self.broadcast();
+            }
             Command::Practice(level) => {
                 self.owner(uid)?;
                 self.waiting()?;
@@ -1017,6 +1038,10 @@ mod tests {
                 .sixteen
         );
         assert!(matches!(room.admin(Some(2)).await, Err(Code::BadState)));
+        assert!(matches!(
+            room.request(a.clone(), Command::BotDifficulty(1)).await,
+            Err(Code::BadState)
+        ));
         assert!(matches!(
             room.request(a, Command::Practice(1)).await,
             Err(Code::BadAction)

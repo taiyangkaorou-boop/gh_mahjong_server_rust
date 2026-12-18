@@ -104,6 +104,9 @@ pub(super) fn choose(view: &S2cGameSnapshot, level: u32) -> Result<Option<C2sAct
     if !view.awaiting_action {
         return Ok(None);
     }
+    if view.legal_actions.iter().any(|a| a.turn_id != view.turn_id) {
+        return Err(RuleError::InvalidHand);
+    }
     match level {
         0 | 1 => Ok(practice_action(view)),
         2 => decide(view),
@@ -252,6 +255,63 @@ fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_bot_levels_finish_seeded_hands_using_only_live_legal_actions() {
+        use crate::room::state_machine::Game;
+        use rand::{SeedableRng, rngs::StdRng};
+        use std::time::{Duration, Instant};
+        for level in 1..=3 {
+            for seed in [4, 21, 89, 127] {
+                let now = Instant::now();
+                let wall = Game::shuffled_wall(&mut StdRng::seed_from_u64(seed));
+                let (mut game, _) =
+                    Game::deal(wall, now, Duration::from_secs(10), Duration::ZERO).unwrap();
+                for _ in 0..700 {
+                    if game.settlement.is_some() {
+                        break;
+                    }
+                    let seat = (0..4).find(|&s| game.awaiting(s)).unwrap();
+                    let view = game.snapshot(seat, now).unwrap();
+                    let decision = choose(&view, level).unwrap().unwrap();
+                    assert_eq!(decision.turn_id, game.turn());
+                    assert!(view.legal_actions.contains(&decision));
+                    game.apply(seat, decision, now).unwrap();
+                }
+                let result = game.settlement.unwrap();
+                assert_ne!(
+                    result.hu_kind, 4,
+                    "invalid bot win on level={level} seed={seed}"
+                );
+                assert_eq!(result.scores.iter().sum::<i32>(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn strategies_reject_stale_actions_and_flower_tiles_in_the_concealed_hand() {
+        let mut view = S2cGameSnapshot {
+            hand: vec![
+                0x61, 0x11, 0x12, 0x13, 0x15, 0x16, 0x17, 0x18, 0x19, 0x21, 0x22, 0x23, 0x24,
+            ],
+            seats: vec![GameSeatView::default(); 4],
+            wind: 0x41,
+            turn_id: 6,
+            awaiting_action: true,
+            legal_actions: vec![C2sAction {
+                turn_id: 6,
+                r#type: ActPass.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(choose(&view, 2).is_err());
+        view.hand[0] = 0x11;
+        view.legal_actions[0].turn_id = 5;
+        for level in [1, 2, 3] {
+            assert!(choose(&view, level).is_err());
+        }
+    }
     #[test]
     fn levels_use_only_the_legal_options_and_keep_an_eight_fan_wait() {
         let action = |kind, tile| C2sAction {
