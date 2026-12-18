@@ -272,6 +272,24 @@ impl Lobby {
         Ok(())
     }
     pub async fn join(&self, p: &Peer, id: &str, accept_sixteen: bool) -> Result<(), Code> {
+        self.join_with(p, id, Command::Join(p.clone(), accept_sixteen))
+            .await
+    }
+    pub async fn watch(&self, p: &Peer, req: C2sWatch, seq: u32) -> Result<(), Code> {
+        let id = req.room_id.trim();
+        let mode = WatchMode::try_from(req.mode).map_err(|_| Code::BadAction)?;
+        let cmd = Command::Watch {
+            mode,
+            seq,
+            join: !id.is_empty(),
+        };
+        if id.is_empty() {
+            self.route(p, cmd).await
+        } else {
+            self.join_with(p, id, cmd).await
+        }
+    }
+    async fn join_with(&self, p: &Peer, id: &str, cmd: Command) -> Result<(), Code> {
         let mut dir = self.dir.lock().await;
         if !Self::current(&dir, p)
             || dir.membership.get(&p.uid()).is_some_and(|old| old != id)
@@ -280,9 +298,7 @@ impl Lobby {
             return Err(Code::BadState);
         }
         let room = dir.rooms.get(id).ok_or(Code::NotFound)?.clone();
-        let rx = room
-            .enqueue(p.clone(), Command::Join(p.clone(), accept_sixteen))
-            .await?;
+        let rx = room.enqueue(p.clone(), cmd).await?;
         let new = dir.membership.insert(p.uid(), id.to_owned()).is_none();
         drop(dir);
         let result = rx.await.unwrap_or(Err(Code::NotFound));

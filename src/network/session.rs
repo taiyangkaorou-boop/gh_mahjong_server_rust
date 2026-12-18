@@ -200,6 +200,7 @@ async fn dispatch(s: &Server, p: &Peer, e: &Envelope, limit: &mut ChatLimit) -> 
             return push_friends(s, id).await;
         }
         Cmd::C2sRoomCreate => return s.lobby.create(p, body(e)?, None).await,
+        Cmd::C2sWatch => return s.lobby.watch(p, body(e)?, e.seq).await,
         Cmd::C2sPracticeStart => {
             let req = body::<C2sPracticeStart>(e)?;
             return s

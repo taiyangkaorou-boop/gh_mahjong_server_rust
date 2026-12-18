@@ -4,6 +4,8 @@ use futures_util::StreamExt;
 use tokio_tungstenite::tungstenite::Message as Ws;
 
 const ADMIN: &str = "local_extensions_test";
+#[path = "spectators.rs"]
+mod spectators;
 struct Running {
     base: String,
     http: reqwest::Client,

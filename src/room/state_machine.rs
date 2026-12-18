@@ -392,9 +392,7 @@ impl Game {
         Ok(actions)
     }
 
-    /// 构造本人视角的重连信息；其它三家只有牌数、公开副露及牌河。
-    pub fn snapshot(&self, seat: usize, now: Instant) -> Result<S2cGameSnapshot, GameError> {
-        let player = self.players.get(seat).ok_or(GameError::BadAction)?;
+    fn seat_views(&self, owner: Option<usize>) -> Result<Vec<GameSeatView>, GameError> {
         let mut seats = Vec::with_capacity(4);
         for (index, p) in self.players.iter().enumerate() {
             let mut melds = Vec::new();
@@ -402,7 +400,7 @@ impl Game {
                 melds.push(MeldView {
                     r#type: meld.kind.into(),
                     offer: meld.offer.into(),
-                    tiles: if index != seat && meld.kind == ActGangAn {
+                    tiles: if owner != Some(index) && meld.kind == ActGangAn {
                         Vec::new()
                     } else {
                         bytes(&meld.tiles()?)
@@ -416,6 +414,28 @@ impl Game {
                 melds,
             });
         }
+        Ok(seats)
+    }
+
+    /// 对观众不指定任何手牌所有人，四家暗杠均隐藏。
+    pub(super) fn public_board(&self) -> Result<PublicBoard, GameError> {
+        Ok(PublicBoard {
+            seats: self.seat_views(None)?,
+            turn_id: self.turn,
+            current: self.current as u32,
+            offered_tile: self.offered.map_or(0, |t| t.wire().into()),
+            wall_left: self.wall.len() as u32,
+            phase: self.phase(),
+            banker: 0,
+            wind: 0x41 + u32::from(self.prevailing),
+            seat_winds: vec![0x41, 0x42, 0x43, 0x44],
+        })
+    }
+
+    /// 构造本人视角的重连信息，其它三家只有牌数、公开副露及牌河。
+    pub fn snapshot(&self, seat: usize, now: Instant) -> Result<S2cGameSnapshot, GameError> {
+        let player = self.players.get(seat).ok_or(GameError::BadAction)?;
+        let seats = self.seat_views(Some(seat))?;
         Ok(S2cGameSnapshot {
             seat: seat as u32,
             hand: bytes(&player.hand),

@@ -21,6 +21,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 mod dissolution;
 use dissolution::Ballot;
+mod spectators;
+use spectators::Audience;
 
 pub(crate) enum Command {
     Join(Peer, bool),
@@ -34,12 +36,20 @@ pub(crate) enum Command {
     Online(Peer),
     Action(C2sAction),
     Snapshot(u32, bool),
+    Watch {
+        mode: WatchMode,
+        seq: u32,
+        join: bool,
+    },
     Invite(Peer),
     Match([Peer; 4]),
     Ranked([Peer; 4], u8),
     Practice(u32),
     BotDifficulty(u32),
-    Chat { room_only: bool, text: Vec<u8> },
+    Chat {
+        room_only: bool,
+        text: Vec<u8>,
+    },
 }
 pub(crate) struct Update {
     pub removed: Vec<i64>,
@@ -77,6 +87,8 @@ pub(crate) struct RoomView {
     hand: u8,
     bot_level: u32,
     recovery_ms: u32,
+    spectators: usize,
+    delayed_spectators: usize,
 }
 #[derive(serde::Serialize)]
 struct SeatView {
@@ -176,6 +188,7 @@ impl RoomHandle {
             between: None,
             paused: None,
             ballot: None,
+            audience: Audience::default(),
             backend,
         })
     }
@@ -210,6 +223,7 @@ impl RoomHandle {
             between: result.map(|r| (now, r)),
             paused: None,
             ballot,
+            audience: Audience::default(),
             backend,
         }))
     }
@@ -292,6 +306,7 @@ struct Room {
     between: Option<(Instant, S2cSettle)>,
     paused: Option<Instant>,
     ballot: Option<Ballot>,
+    audience: Audience,
     backend: Backend,
 }
 
@@ -306,13 +321,15 @@ impl Room {
     }
     fn wakeup(&self, now: Instant) -> Option<Instant> {
         if let Some(start) = self.paused {
-            return Some(start + Duration::from_secs(RECOVERY_SECS));
+            let resume = start + Duration::from_secs(RECOVERY_SECS);
+            return Some(self.audience.next_due().map_or(resume, |at| at.min(resume)));
         }
         let auto = self.seats.map(|uid| uid < 0 || self.offline.contains(&uid));
         [
             self.between.as_ref().map(|(end, _)| *end),
             self.game.as_ref().and_then(|r| r.wakeup(auto, now)),
             self.ballot.as_ref().map(|v| v.deadline),
+            self.audience.next_due(),
         ]
         .into_iter()
         .flatten()
@@ -370,6 +387,9 @@ impl Room {
         self.broadcast();
     }
     async fn advance_timer(&mut self, now: Instant) -> Result<(), Code> {
+        if self.audience.deliver(now, &self.members) {
+            return Ok(());
+        }
         if self.paused.is_some() {
             self.resume(now);
             return Ok(());
@@ -423,7 +443,10 @@ impl Room {
             self.broadcast();
         }
         let st = self.state(String::new());
+        let (spectators, delayed_spectators) = self.audience.counts();
         Ok(RoomView {
+            spectators,
+            delayed_spectators,
             room_id: st.room_id,
             owner: st.owner,
             phase: st.phase,
@@ -516,7 +539,7 @@ impl Room {
     }
     fn all(&self, env: Envelope) {
         for p in self.members.values() {
-            if !self.offline.contains(&p.uid()) {
+            if !self.offline.contains(&p.uid()) && !self.restrict_live(p.uid()) {
                 p.send(env.clone());
             }
         }
@@ -632,10 +655,22 @@ impl Room {
         tracing::info!(room_id=%self.id,match_id=%round.id,players=?seats,ranked=self.ranked(),"game started");
         self.game = Some(round);
         self.broadcast();
-        self.send_frames(frames);
+        self.send_frames(frames, None);
         Ok(())
     }
-    fn send_frames(&self, frames: Vec<SeatFrame>) {
+    fn send_frames(&mut self, frames: Vec<SeatFrame>, finished: Option<&Game>) {
+        let public = if !frames.is_empty() && !self.audience.is_empty() {
+            match self.public_frame(&frames, finished) {
+                Ok(frame) => Some(frame),
+                // 已提交的合法动作仍然发给本人，观战构造失败绝不回退到个人帧。
+                Err(e) => {
+                    error!(room_id=%self.id,error=%e,"could not project public board");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         for f in frames {
             let uid = self.seats[f.seat];
             if !self.offline.contains(&uid)
@@ -643,6 +678,10 @@ impl Room {
             {
                 p.send(f.envelope);
             }
+        }
+        if let Some(frame) = public {
+            self.audience
+                .publish(frame, &self.members, None, Instant::now());
         }
     }
     async fn play(&mut self, seat: usize, action: C2sAction, now: Instant) -> Result<(), Code> {
@@ -715,7 +754,7 @@ impl Room {
                 self.finish_vote(DissolveStatus::Cancelled, 0);
                 self.ready = self.seats.map(|uid| uid < 0);
             }
-            self.send_frames(frames);
+            self.send_frames(frames, Some(&next));
             self.broadcast();
         } else {
             if let Some(db) = self.backend.store() {
@@ -736,7 +775,7 @@ impl Room {
             r.step += 1;
             r.record(&frames, elapsed);
             r.checkpoint(elapsed, Instant::now());
-            self.send_frames(frames);
+            self.send_frames(frames, None);
         }
         Ok(())
     }
@@ -779,11 +818,13 @@ impl Room {
     }
     async fn handle(&mut self, peer: Peer, cmd: Command) -> Result<Update, Code> {
         let uid = peer.uid();
-        if !matches!(cmd, Command::Join(..) | Command::Online(_))
-            && !self
-                .members
-                .get(&uid)
-                .is_some_and(|member| member.same(&peer))
+        if !matches!(
+            cmd,
+            Command::Join(..) | Command::Online(_) | Command::Watch { join: true, .. }
+        ) && !self
+            .members
+            .get(&uid)
+            .is_some_and(|member| member.same(&peer))
         {
             return Err(Code::PermDenied);
         }
@@ -797,7 +838,7 @@ impl Room {
                 if self.sixteen && !accept_sixteen || self.ranked() {
                     return Err(Code::BadState);
                 }
-                if self.members.len() >= 8 && !self.members.contains_key(&uid) {
+                if !self.can_add_member(uid) {
                     return Err(Code::RoomFull);
                 }
                 self.members.insert(uid, p);
@@ -833,6 +874,7 @@ impl Room {
                     self.seats[i] = 0;
                     self.ready[i] = false;
                 }
+                self.audience.remove(uid);
                 self.seats[s] = uid;
                 self.ready[s] = false;
                 self.competition = None;
@@ -859,6 +901,9 @@ impl Room {
                 self.broadcast();
             }
             Command::Offline | Command::Leave => {
+                if matches!(cmd, Command::Offline) {
+                    self.audience.remove(uid);
+                }
                 if self.locked() && (self.seat(uid).is_ok() || uid == self.owner) {
                     if matches!(cmd, Command::Offline) {
                         if self.seat(uid).is_ok() {
@@ -951,10 +996,11 @@ impl Room {
                 ));
             }
             Command::Snapshot(seq, waits) => self.snapshot(&peer, seq, waits)?,
+            Command::Watch { mode, seq, .. } => self.watch(peer, mode, seq)?,
             Command::Dissolve(request) => return self.vote(uid, request, Instant::now()).await,
             Command::Action(act) => self.play(self.seat(uid)?, act, Instant::now()).await?,
             Command::Chat { room_only, text } => {
-                if self.ranked() && self.game.is_some() {
+                if self.restrict_live(uid) || self.ranked() && self.game.is_some() {
                     return Err(Code::PermDenied);
                 }
                 if room_only {
@@ -975,6 +1021,7 @@ impl Room {
         Ok(update)
     }
     fn remove(&mut self, uid: i64) {
+        self.audience.remove(uid);
         self.offline.remove(&uid);
         self.members.remove(&uid);
         if let Ok(s) = self.seat(uid) {

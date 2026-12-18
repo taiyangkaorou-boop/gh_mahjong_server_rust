@@ -30,6 +30,9 @@ enum Cmd {
   S2C_DISSOLVE_STATE = 58;
   C2S_RANKED_JOIN = 59;
   C2S_BOT_DIFFICULTY = 60;
+  C2S_WATCH = 61;
+  S2C_WATCH_STATE = 62;
+  S2C_WATCH_FRAME = 63;
   S2C_ROOM_STATE = 46;
   C2S_ACTION = 80;
   S2C_GAME_EVENT = 81;
@@ -187,6 +190,50 @@ message GameSeatView {
   bytes flowers = 2;
   bytes discards = 3;
   repeated MeldView melds = 4;
+}
+
+enum WatchMode {
+  WATCH_MODE_OFF = 0;
+  WATCH_MODE_LIVE = 1;
+  WATCH_MODE_DELAYED = 2;
+}
+// 已入房的旁观者可省略 room_id；带房号时申请加入观战，排位只接受延迟模式。
+message C2SWatch { WatchMode mode = 1; string room_id = 2; }
+message S2CWatchState { WatchMode mode = 1; uint32 delay_ms = 2; string room_id = 3; }
+// 观战协议只含公开牌面，不能承载本人手牌、听口、合法动作或结算手牌。
+message PublicBoard {
+  repeated GameSeatView seats = 1;
+  uint32 turn_id = 2;
+  uint32 current = 3;
+  uint32 offered_tile = 4;
+  uint32 wall_left = 5;
+  uint32 phase = 6;
+  uint32 banker = 7;
+  uint32 wind = 8;
+  repeated uint32 seat_winds = 9;
+}
+message WatchEvent {
+  ActionType type = 1;
+  uint32 seat = 2;
+  uint32 tile = 3;
+  bytes tiles = 4;
+}
+message PublicSettlement {
+  string match_id = 1;
+  int32 hu_kind = 2;
+  int32 fan = 3;
+  uint32 winner = 4;
+  repeated int32 scores = 5;
+}
+message S2CWatchFrame {
+  string room_id = 1;
+  uint64 revision = 2;
+  repeated int64 players = 3;
+  PublicBoard board = 4;
+  CompetitionView competition = 5;
+  repeated WatchEvent events = 6;
+  PublicSettlement result = 7;
+  MatchMode mode = 8;
 }
 message S2CGameSnapshot {
   string room_id = 1;

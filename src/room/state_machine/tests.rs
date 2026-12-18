@@ -12,6 +12,30 @@ fn deal() -> (Game, Vec<SeatFrame>, Instant) {
     (game, frames, now)
 }
 #[test]
+fn public_board_hides_every_concealed_kong_while_the_player_keeps_their_own() {
+    let (mut game, _, _) = deal();
+    for seat in 0..4 {
+        game.players[seat].melds = vec![Meld {
+            kind: ActGangAn,
+            tile: tile(1 + seat as u8),
+            offer: 0,
+        }];
+    }
+    let public = game.public_board().unwrap();
+    assert!(public.seats.iter().all(|p| p.melds[0].tiles.is_empty()));
+    for seat in 0..4 {
+        let personal = game.seat_views(Some(seat)).unwrap();
+        assert_eq!(personal[seat].melds[0].tiles.len(), 4);
+        assert!(
+            personal
+                .iter()
+                .enumerate()
+                .all(|(i, p)| i == seat || p.melds[0].tiles.is_empty())
+        );
+    }
+}
+
+#[test]
 fn prevailing_wind_in_deals_and_reconnect_snapshots() {
     let now = Instant::now();
     for wind in 0..=4 {
