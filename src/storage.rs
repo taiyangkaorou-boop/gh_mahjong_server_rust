@@ -5,6 +5,8 @@ use crate::{
 };
 mod archive;
 mod journal;
+mod ratings;
+pub use ratings::{Rating, RatingChange, Tier};
 pub(crate) mod moderation;
 mod series;
 mod settlement;

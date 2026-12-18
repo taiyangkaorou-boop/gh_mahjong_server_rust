@@ -65,6 +65,7 @@ pub async fn serve(
         .route("/ws", get(websocket))
         .route("/v1/matches", get(history))
         .route("/v1/stats", get(stats))
+        .route("/v1/rating", get(rating))
         .route("/v1/series", get(series_history))
         .route("/v1/series/{id}", get(series_detail))
         .route("/v1/rankings", get(rankings))
@@ -193,6 +194,16 @@ async fn authorize(s: &Server, h: &HeaderMap) -> Result<i64, StatusCode> {
 }
 fn personal<T: serde::Serialize>(data: T) -> Response {
     ([("Cache-Control", "private, no-store")], Json(data)).into_response()
+}
+async fn rating(State(s): State<Server>, h: HeaderMap) -> Response {
+    let uid = match authorize(&s, &h).await {
+        Ok(uid) => uid,
+        Err(status) => return status.into_response(),
+    };
+    match s.store.rating(uid).await {
+        Ok(report) => personal(report),
+        Err(e) => internal(e),
+    }
 }
 async fn stats(State(s): State<Server>, h: HeaderMap) -> Response {
     let uid = match authorize(&s, &h).await {

@@ -651,6 +651,7 @@ mod tests {
                     assert!(limited.admin_rooms().await.is_empty());
                 }
                 if n < 16 {
+                    assert_eq!(db.rating(users[0]).await?.rated_series, 0);
                     // 参赛者可以复盘已结算的盘，但在整场结束前不能将它分享给外部玩家。
                     assert!(matches!(
                         db.share(users[0], &opening, false).await,
@@ -681,6 +682,15 @@ mod tests {
             assert!(db.share(users[0], &opening, false).await?.is_some());
         }
         let board = db.rankings(users[0]).await?;
+        for (uid, delta) in users.into_iter().zip([24, -8, -8, -8]) {
+            let rating = db.rating(uid).await?;
+            assert_eq!((rating.rating, rating.rated_series), (1500 + delta, 1));
+            assert_eq!(rating.recent.len(), 1);
+            assert_eq!(
+                (rating.recent[0].before, rating.recent[0].delta),
+                (1500, delta)
+            );
+        }
         let stats = db.player_stats(users[0]).await?;
         assert_eq!(stats.overall.hands, 48);
         assert_eq!((stats.completed_series, stats.first_places), (3, 3));
