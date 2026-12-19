@@ -1,10 +1,10 @@
 # v0.3.0 服务端复查与兼容性验收
 
-2026 年 12 月 18 日在 Windows x86-64、Rust 1.96.0、MSVC 和本机独立 PostgreSQL 17.10 完成。使用测试账号、独立数据库和本机回环地址。集成分支为 `codex/integration/v0.3.0_main`，服务端验收代码为 `3e35008`。保留 Cargo 包版本 0.2.0，未发布、打标签、部署或推送。新接口、升级和回退方法见[接入与运维说明](operations_v0_3_0.md)。
+2026 年 12 月 18 日在 Windows x86-64、Rust 1.96.0、MSVC 和本机独立 PostgreSQL 17.10 完成。使用测试账号、独立数据库和本机回环地址。验收基于集成分支 `codex/integration/v0.3.0_main` 的服务端代码 `3e35008`（验收时尚未升级 Cargo 包版本）；随后于 2026 年 12 月 19 日将包版本升至 `0.3.0`、合入 `main` 并打 `v0.3.0` 标签发布。新接口、升级和回退方法见[接入与运维说明](operations_v0_3_0.md)。
 
 ## 同步结论
 
-- 服务端 [main 的基线提交](https://github.com/taiyangkaorou-boop/gh_mahjong_server_rust/commit/fe7a97ad3fda621c699640e77efe6c2ddeb1cf0c) 与最新标签 `v0.2.0` 都是 `fe7a97a`。本地 `main` 从 `1564dda` 快进，同步复查时与 `origin/main` 相差 0 个提交。远端尚无 v0.3.0 标签。
+- 服务端 [main 的基线提交](https://github.com/taiyangkaorou-boop/gh_mahjong_server_rust/commit/fe7a97ad3fda621c699640e77efe6c2ddeb1cf0c) 与最新标签 `v0.2.0` 都是 `fe7a97a`。本地 `main` 从 `1564dda` 快进，同步复查时与 `origin/main` 相差 0 个提交。复查时远端尚无 v0.3.0 标签。
 - 原本地 `codex/integration/v0.3.0` 的 `8eac7cd` 基于另一条开发历史。与正式版比较，两边分别有 1 和 45 个独有提交，协议有 14 处同号异义。直接沿用会把旧匹配的 `08 01` 从 16 盘开关读成 1 盘，把三级练习读成盘数，并丢失房间聊天范围。两条历史分别保留。本次从正式版逐项实现，旧开发库未与正式版测试库混用。
 - [配套客户端](https://github.com/taiyangkaorou-boop/gh_mahjong_client/commit/a298f997359ceda1232d11989b5c1dcdfbea9eb4) 的 `main` 和 `v0.2.0` 都指向 `a298f99`，未修改其源码。客户端与服务端原版 `gbmj.proto` 的 Git 内容完全一致。逐项比较 protoc 描述符，保留 **36 个原消息、129 个原字段和 52 个原枚举值**，原字段与枚举值改动均为 0。另增 10 个消息、49 个字段和 22 个枚举值。固定字节测试覆盖上述冲突位置与房内聊天、听口开关。
 - 原版客户端继续使用原来的玩法。新命令由支持扩展的客户端主动发起，旧端也可能收到可忽略的新通知。旧网页将总盘数固定显示为 16，查看新短赛记录时不能准确显示 4 或 8 盘，也没有解散投票或观战的操作入口。

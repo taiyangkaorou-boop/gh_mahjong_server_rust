@@ -1,6 +1,6 @@
 # v0.3.0 客户端接入与运维
 
-本开发分支在[正式服务端 v0.2.0](https://github.com/taiyangkaorou-boop/gh_mahjong_server_rust/tree/v0.2.0)上扩展。配套的[网页客户端 v0.2.0](https://github.com/taiyangkaorou-boop/gh_mahjong_client/tree/v0.2.0)可继续使用原有功能。新玩法由新版客户端主动发起。协议以 [gbmj.proto](../proto/gbmj.proto) 为准，登录、好友、举报、收藏、分享与复核流程沿用[原版说明](release_v0_2_0.md)。分支记录和验收结果见[复查报告](review_v0_3_0.md)。
+本版本（v0.3.0）在[正式服务端 v0.2.0](https://github.com/taiyangkaorou-boop/gh_mahjong_server_rust/tree/v0.2.0)上扩展。配套的[网页客户端 v0.2.0](https://github.com/taiyangkaorou-boop/gh_mahjong_client/tree/v0.2.0)可继续使用原有功能。新玩法由新版客户端主动发起。协议以 [gbmj.proto](../proto/gbmj.proto) 为准，登录、好友、举报、收藏、分享与复核流程沿用[原版说明](release_v0_2_0.md)。分支记录和验收结果见[复查报告](review_v0_3_0.md)。
 
 **旧端显示边界**　原版网页的比赛和战绩页面把总盘数固定写成 16。用旧端查看已参加过 4 或 8 盘比赛的账号时，分母可能显示为 16。旧端也没有投票按钮，混合牌桌无法靠旧端主动投同意票，等待到期后牌局照常继续。需要这些功能的玩家应使用已接入新协议的客户端。本仓库只改服务端和内置 GM 页面。
 
