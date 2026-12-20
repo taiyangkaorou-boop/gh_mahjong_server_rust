@@ -89,13 +89,12 @@ async fn concealed_kong_and_supplement_are_private_after_real_room_recovery() ->
         .until(Cmd::S2cSettle)
         .await?
         .decode_body::<S2cSettle>()?;
-    let views: Vec<(i16, Json<Vec<ReplayFrame>>)> =
-        sqlx::query_as("SELECT seat,replay FROM match_seats WHERE match_id=$1")
-            .bind(&end.match_id)
-            .fetch_all(&pool)
-            .await?;
-    ensure!(views.len() == 4);
-    for (seat, Json(frames)) in views {
+    let db = Store::open(&std::env::var("GBMJ_TEST_DATABASE_URL")?).await?;
+    for seat in 0..4u8 {
+        let frames = db
+            .replay_for_seat(owner.uid, &end.match_id, Some(seat))
+            .await?
+            .context("missing seat replay")?;
         let mut found = false;
         for frame in frames {
             let e = Envelope::decode(frame.envelope.as_slice())?;

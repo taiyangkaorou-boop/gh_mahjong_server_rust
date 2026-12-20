@@ -681,9 +681,10 @@ impl Room {
         }
     }
     fn all(&self, env: Envelope) {
+        let encoded = crate::network::peer::encode_envelope(&env);
         for p in self.members.values() {
             if !self.offline.contains(&p.uid()) && !self.restrict_live(p.uid()) {
-                p.send(env.clone());
+                p.send_encoded(encoded.clone());
             }
         }
     }
@@ -920,26 +921,39 @@ impl Room {
                 let _ = reply.send(Ok(Update::none()));
                 continue;
             }
-            let mut trial = next.clone();
-            match trial.apply_mut(seat, action, time) {
-                Ok(applied) => {
-                    if trial.settlement.is_some() && !moves.is_empty() {
-                        pending.push_front(Request::Player {
-                            peer,
-                            cmd: Command::Action(action),
-                            reply,
-                        });
-                        for (p, a, rpl) in iter.rev() {
-                            pending.push_front(Request::Player {
-                                peer: p,
-                                cmd: Command::Action(a),
-                                reply: rpl,
-                            });
-                        }
-                        break;
-                    }
+            let must_guard = !moves.is_empty() && next.waiting_count() == 1;
+            let result = if must_guard {
+                let mut trial = next.clone();
+                trial.apply_mut(seat, action, time).map(|applied| {
                     let done = trial.turn() != prev_turn || trial.settlement.is_some();
-                    next = trial;
+                    (Some(trial), applied, done)
+                })
+            } else {
+                next.apply_mut(seat, action, time).map(|applied| {
+                    let done = next.turn() != prev_turn || next.settlement.is_some();
+                    (None, applied, done)
+                })
+            };
+            match result {
+                Ok((trial, applied, done)) => {
+                    if let Some(trial) = trial {
+                        if trial.settlement.is_some() {
+                            pending.push_front(Request::Player {
+                                peer,
+                                cmd: Command::Action(action),
+                                reply,
+                            });
+                            for (p, a, rpl) in iter.rev() {
+                                pending.push_front(Request::Player {
+                                    peer: p,
+                                    cmd: Command::Action(a),
+                                    reply: rpl,
+                                });
+                            }
+                            break;
+                        }
+                        next = trial;
+                    }
                     moves.push(Move {
                         seat,
                         elapsed,
@@ -1534,7 +1548,7 @@ mod tests {
 
     fn memory_room_with_deal(
         auto_pass: Option<Duration>,
-    ) -> (Room, [Peer; 4], [mpsc::Receiver<Envelope>; 4]) {
+    ) -> (Room, [Peer; 4], [crate::network::peer::TestInbox; 4]) {
         use rand::{SeedableRng, rngs::StdRng};
         let p0 = Peer::new(1, "p1".into());
         let p1 = Peer::new(2, "p2".into());

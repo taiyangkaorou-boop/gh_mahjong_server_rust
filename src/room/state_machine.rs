@@ -233,6 +233,9 @@ impl Game {
     pub(super) fn awaiting(&self, seat: usize) -> bool {
         self.waiting(seat)
     }
+    pub(super) fn waiting_count(&self) -> usize {
+        (0..4).filter(|&s| self.waiting(s)).count()
+    }
     pub(super) fn responding(&self) -> bool {
         matches!(self.phase, Phase::Response | Phase::RobKong)
     }

@@ -1,6 +1,6 @@
 //! 牌谱收藏和可撤销的分享授权。数据库只保存分享码摘要，所有读取均重新核验授权。
 use super::{MatchSummary, ReplayFrame, Store, StoreError, token_hash};
-use sqlx::{Row, types::Json};
+use sqlx::Row;
 
 const SHAREABLE:&str="(h.competition_id IS NULL OR EXISTS(
     SELECT 1 FROM competition_hands last_hand
@@ -139,13 +139,21 @@ impl Store {
         seat: Option<u8>,
         code: Option<&str>,
     ) -> Result<Option<Vec<ReplayFrame>>, sqlx::Error> {
-        let row:Option<Json<Vec<ReplayFrame>>>=sqlx::query_scalar("SELECT target.replay FROM match_seats target
+        let row: Option<super::StoredReplay> = sqlx::query_as(
+            "SELECT target.replay_bin, target.replay FROM match_seats target
             LEFT JOIN match_seats member ON member.match_id=target.match_id AND member.uid=$2
             WHERE target.match_id=$1 AND target.seat=COALESCE($3,member.seat,0::smallint)
             AND (member.uid IS NOT NULL OR EXISTS(SELECT 1 FROM replay_shares a WHERE a.match_id=$1 AND a.code_hash=$4)
-            OR EXISTS(SELECT 1 FROM replay_favorites f WHERE f.match_id=$1 AND f.uid=$2 AND f.source_hash IS NOT NULL))")
-            .bind(id).bind(uid).bind(seat.map(i16::from)).bind(code.map(token_hash)).fetch_optional(&self.pool).await?;
-        Ok(row.map(|r| r.0))
+            OR EXISTS(SELECT 1 FROM replay_favorites f WHERE f.match_id=$1 AND f.uid=$2 AND f.source_hash IS NOT NULL))",
+        )
+        .bind(id)
+        .bind(uid)
+        .bind(seat.map(i16::from))
+        .bind(code.map(token_hash))
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(bin, json)| Self::decode_seat_replay(bin, json))
+            .transpose()
     }
 }
 

@@ -71,8 +71,13 @@ async fn run_tables(mode: SyncMode) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(30), server).await???;
     let ids = result?;
     let db = sqlx::PgPool::connect(&url).await?;
-    let persisted: i64 = sqlx::query_scalar("SELECT count(*) FROM match_seats WHERE match_id = ANY($1) AND jsonb_array_length(replay) > 0")
-        .bind(&ids).fetch_one(&db).await?;
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM match_seats WHERE match_id = ANY($1)
+         AND (coalesce(octet_length(replay_bin), 0) > 0 OR jsonb_array_length(replay) > 0)",
+    )
+    .bind(&ids)
+    .fetch_one(&db)
+    .await?;
     ensure!(persisted as usize == rooms * 4, "missing per-seat replays");
     Ok(())
 }

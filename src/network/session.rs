@@ -123,7 +123,7 @@ pub(super) async fn run(mut socket: WebSocket, s: Server, ip: std::net::IpAddr) 
         loop {
             let message = tokio::select! {biased;
                 _=writer_closed.changed()=>break,
-                env=outgoing.recv()=>match env{Some(e)=>Ws::Binary(e.encode_to_vec().into()),None=>break},
+                env=outgoing.recv()=>match env{Some(bytes)=>Ws::Binary(bytes),None=>break},
                 _=heartbeat.tick()=>Ws::Ping(Default::default())
             };
             if !matches!(
@@ -161,7 +161,7 @@ pub(super) async fn run(mut socket: WebSocket, s: Server, ip: std::net::IpAddr) 
             }
             continue;
         };
-        if !s.lobby.active(&peer).await {
+        if peer.is_closed() {
             break;
         }
         let seq = env.seq;
@@ -246,10 +246,9 @@ async fn dispatch(s: &Server, p: &Peer, e: &Envelope, limit: &mut ChatLimit) -> 
             }
             let rating = s
                 .store
-                .rating(p.uid())
+                .current_rating(p.uid())
                 .await
-                .map_err(|_| Code::BadState)?
-                .rating;
+                .map_err(|_| Code::BadState)?;
             return s.lobby.join_ranked(p, req.total_hands, rating, e.seq).await;
         }
         Cmd::C2sMatchCancel => {

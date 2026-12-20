@@ -74,7 +74,7 @@ fn unpack(row: &sqlx::postgres::PgRow) -> Result<(MatchRecord, S2cSettle), sqlx:
     if Sha256::digest(bytes).as_slice() != row.try_get::<&[u8], _>("digest")? {
         return Err(conflict());
     }
-    let record: MatchRecord = serde_json::from_slice(bytes).map_err(|_| conflict())?;
+    let record: MatchRecord = super::codec::decode_match_record(bytes)?;
     let result = record.checked_result()?;
     if row.try_get::<&str, _>("match_id")? != record.id
         || (
@@ -133,7 +133,7 @@ impl Store {
         {
             return Err(conflict());
         }
-        let payload = serde_json::to_vec(m).map_err(|_| conflict())?;
+        let payload = super::codec::encode_match_record(m);
         let digest = Sha256::digest(&payload).to_vec();
         let (series, hand) = group(result);
         let mut tx = self.pool.begin().await?;
@@ -226,10 +226,9 @@ impl Store {
             return tx.commit().await;
         };
         let (m, result) = unpack(&row)?;
-        if !Self::insert_match(&mut tx, &m).await? {
+        if !Self::insert_match_header(&mut tx, &m).await? {
             return Err(conflict());
         }
-        self.archive_competition(&mut tx, &m, &result).await?;
         if result.mode != 0 {
             sqlx::query("INSERT INTO match_modes(match_id,mode) VALUES($1,$2)")
                 .bind(&m.id)
@@ -237,6 +236,11 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        // 在插入座位前写入玩法与赛制行，使统计触发器一次命中最终分类。
+        self.archive_competition_hand(&mut tx, &m, &result).await?;
+        Self::insert_match_seats(&mut tx, &m).await?;
+        self.archive_competition_scores(&mut tx, &m, &result)
+            .await?;
         sqlx::query("INSERT INTO settlement_receipts(match_id,digest) SELECT match_id,digest FROM settlement_jobs WHERE match_id=$1")
             .bind(id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM settlement_jobs WHERE match_id=$1")

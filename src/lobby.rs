@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 mod ranked;
 
 #[derive(Default)]
@@ -25,7 +25,7 @@ struct Directory {
 }
 #[derive(Clone)]
 pub(crate) struct Lobby {
-    dir: Arc<Mutex<Directory>>,
+    dir: Arc<RwLock<Directory>>,
     backend: Backend,
     max_rooms: usize,
     auto_pass: Option<Duration>,
@@ -85,7 +85,7 @@ impl Lobby {
             tracing::info!(room_id=%id,steps=moves.len(),"recovered room");
             prepared.push((id, room));
         }
-        let mut dir = self.dir.lock().await;
+        let mut dir = self.dir.write().await;
         dir.membership = membership;
         let start = std::time::Instant::now();
         let restored = prepared.len();
@@ -95,7 +95,7 @@ impl Lobby {
         Ok(restored)
     }
     pub async fn connect(&self, peer: Peer, seq: u32, guard: SessionGuard) {
-        let mut dir = self.dir.lock().await;
+        let mut dir = self.dir.write().await;
         if dir.closing {
             peer.close();
             return;
@@ -127,7 +127,7 @@ impl Lobby {
                 .await
                 .is_err()
         {
-            let mut dir = self.dir.lock().await;
+            let mut dir = self.dir.write().await;
             if room.is_closed() {
                 Self::prune(&mut dir);
             } else if Self::current(&dir, &peer)
@@ -145,7 +145,7 @@ impl Lobby {
         }
     }
     pub async fn disconnect(&self, peer: &Peer) -> bool {
-        let mut dir = self.dir.lock().await;
+        let mut dir = self.dir.write().await;
         if !Self::current(&dir, peer) {
             return false;
         }
@@ -173,7 +173,7 @@ impl Lobby {
     pub async fn overview(&self) -> LobbyOverview {
         use futures_util::{StreamExt, stream};
         let (mut handles, online, casual_queue, competition_queue, ranked_queue) = {
-            let dir = self.dir.lock().await;
+            let dir = self.dir.read().await;
             (
                 dir.rooms
                     .iter()
@@ -218,7 +218,7 @@ impl Lobby {
     pub async fn add_bots(&self, id: &str, level: u32) -> Result<RoomView, Code> {
         let room = self
             .dir
-            .lock()
+            .read()
             .await
             .rooms
             .get(id)
@@ -226,15 +226,16 @@ impl Lobby {
             .ok_or(Code::NotFound)?;
         room.admin(Some(level)).await
     }
+    #[cfg(test)]
     pub async fn active(&self, peer: &Peer) -> bool {
-        Self::current(&*self.dir.lock().await, peer)
+        Self::current(&*self.dir.read().await, peer)
     }
     fn room(dir: &Directory, uid: i64) -> Result<(String, RoomHandle), Code> {
         let id = dir.membership.get(&uid).ok_or(Code::BadState)?;
         Ok((id.clone(), dir.rooms.get(id).ok_or(Code::NotFound)?.clone()))
     }
     async fn update(&self, id: &str, room: &RoomHandle, update: Update) {
-        let mut dir = self.dir.lock().await;
+        let mut dir = self.dir.write().await;
         if !dir.rooms.get(id).is_some_and(|r| r.same(room)) {
             return;
         }
@@ -286,7 +287,7 @@ impl Lobby {
         m: C2sRoomCreate,
         practice: Option<u32>,
     ) -> Result<(), Code> {
-        let mut dir = self.dir.lock().await;
+        let mut dir = self.dir.write().await;
         Self::prune(&mut dir);
         if !Self::current(&dir, p) || dir.membership.contains_key(&p.uid()) || dir.queued(p.uid()) {
             return Err(Code::BadState);
@@ -315,7 +316,7 @@ impl Lobby {
         Ok(())
     }
     async fn discard_unopened(&self, id: &str, room: &RoomHandle) {
-        let mut dir = self.dir.lock().await;
+        let mut dir = self.dir.write().await;
         if dir.rooms.get(id).is_some_and(|r| r.same(room)) {
             dir.membership.retain(|_, r| r != id);
             dir.rooms.remove(id);
@@ -340,7 +341,7 @@ impl Lobby {
         }
     }
     async fn join_with(&self, p: &Peer, id: &str, cmd: Command) -> Result<(), Code> {
-        let mut dir = self.dir.lock().await;
+        let mut dir = self.dir.write().await;
         if !Self::current(&dir, p)
             || dir.membership.get(&p.uid()).is_some_and(|old| old != id)
             || dir.queued(p.uid())
@@ -366,7 +367,7 @@ impl Lobby {
         result.map(|_| ())
     }
     pub async fn route(&self, p: &Peer, cmd: Command) -> Result<(), Code> {
-        let dir = self.dir.lock().await;
+        let dir = self.dir.read().await;
         if !Self::current(&dir, p) {
             return Err(Code::AuthFail);
         }
@@ -393,7 +394,7 @@ impl Lobby {
         seq: u32,
         sixteen: bool,
     ) -> Result<(), Code> {
-        let mut dir = self.dir.lock().await;
+        let mut dir = self.dir.write().await;
         Self::prune(&mut dir);
         let uid = p.uid();
         if !Self::current(&dir, p) || dir.membership.contains_key(&uid) {
@@ -467,7 +468,7 @@ impl Lobby {
         Ok(())
     }
     pub async fn chat(&self, p: &Peer, m: C2sChat) -> Result<(), Code> {
-        let dir = self.dir.lock().await;
+        let dir = self.dir.read().await;
         if !Self::current(&dir, p) {
             return Err(Code::AuthFail);
         }
@@ -502,15 +503,16 @@ impl Lobby {
         Ok(())
     }
     pub async fn peer(&self, uid: i64) -> Option<Peer> {
-        self.dir.lock().await.peers.get(&uid).cloned()
+        self.dir.read().await.peers.get(&uid).cloned()
     }
     pub async fn broadcast(&self, env: Envelope) {
-        for peer in self.dir.lock().await.peers.values() {
-            peer.send(env.clone());
+        let encoded = crate::network::peer::encode_envelope(&env);
+        for peer in self.dir.read().await.peers.values() {
+            peer.send_encoded(encoded.clone());
         }
     }
     pub async fn push_friends(&self, uid: i64, mut sync: S2cFriendSync) {
-        let dir = self.dir.lock().await;
+        let dir = self.dir.read().await;
         if let Some(p) = dir.peers.get(&uid) {
             for item in sync.friends.iter_mut().chain(&mut sync.pending) {
                 item.online = dir.peers.contains_key(&item.uid);
@@ -519,7 +521,7 @@ impl Lobby {
         }
     }
     pub async fn close(&self) {
-        let mut dir = self.dir.lock().await;
+        let mut dir = self.dir.write().await;
         dir.closing = true;
         for p in dir.peers.values() {
             p.close();
@@ -547,7 +549,7 @@ mod tests {
             .create(&owner, C2sRoomCreate::default(), None)
             .await
             .unwrap();
-        let (id, room) = Lobby::room(&*lobby.dir.lock().await, owner.uid()).unwrap();
+        let (id, room) = Lobby::room(&*lobby.dir.read().await, owner.uid()).unwrap();
         room.fill_mailbox_for_test();
         (lobby, owner, other, id, room)
     }
@@ -579,7 +581,7 @@ mod tests {
             futures_util::poll!(vote.as_mut()),
             Poll::Ready(Err(Code::RateLimited))
         );
-        let dir = lobby.dir.try_lock().expect("one table held the directory");
+        let dir = lobby.dir.try_write().expect("one table held the directory");
         assert_eq!(dir.membership.get(&owner.uid()), Some(&id));
         assert!(!dir.membership.contains_key(&guest.uid()));
         drop(dir);
@@ -597,7 +599,7 @@ mod tests {
         let (next, _rx, _) = Peer::new(owner.uid(), "next".into());
         let mut connect = std::pin::pin!(lobby.connect(next.clone(), 2, SessionGuard::Test));
         assert!(futures_util::poll!(connect.as_mut()).is_pending());
-        assert!(lobby.dir.try_lock().is_ok(), "reconnect held directory");
+        assert!(lobby.dir.try_write().is_ok(), "reconnect held directory");
         lobby
             .create(&guest, C2sRoomCreate::default(), None)
             .await
@@ -607,7 +609,7 @@ mod tests {
         room.fill_mailbox_for_test();
         let mut drop_session = std::pin::pin!(lobby.disconnect(&next));
         assert!(futures_util::poll!(drop_session.as_mut()).is_pending());
-        assert!(lobby.dir.try_lock().is_ok(), "disconnect held directory");
+        assert!(lobby.dir.try_write().is_ok(), "disconnect held directory");
         assert!(drop_session.await);
         assert!(!lobby.active(&next).await);
         assert!(lobby.active(&guest).await);
@@ -628,10 +630,10 @@ mod tests {
             Some(Duration::from_millis(250)),
         );
         lobby.discard_unopened(&id, &stale).await;
-        let current = Lobby::room(&*lobby.dir.lock().await, owner.uid()).unwrap();
+        let current = Lobby::room(&*lobby.dir.read().await, owner.uid()).unwrap();
         assert!(current.1.same(&room));
         lobby.discard_unopened(&id, &room).await;
-        let dir = lobby.dir.lock().await;
+        let dir = lobby.dir.read().await;
         assert!(dir.membership.is_empty() && dir.rooms.is_empty());
         drop(dir);
         stale.stop().await;
@@ -662,7 +664,7 @@ mod tests {
         assert!(!lobby.disconnect(&old).await);
         assert!(lobby.active(&new).await);
         lobby.matchmaking(&new, false, 4, false).await.unwrap();
-        assert!(lobby.dir.lock().await.queue.is_empty());
+        assert!(lobby.dir.read().await.queue.is_empty());
     }
     #[tokio::test]
     async fn separate_queues_disable_ranked_chat_and_lock_intermission_seats() {
@@ -676,7 +678,7 @@ mod tests {
             players.push(p);
             rxs.push(rx);
         }
-        assert_eq!(lobby.dir.lock().await.queue, [(2, false)]);
+        assert_eq!(lobby.dir.read().await.queue, [(2, false)]);
         let owner = &players[0];
         let mut deal = None;
         while let Ok(env) = rxs[0].try_recv() {
@@ -765,7 +767,7 @@ mod tests {
             .unwrap()
             .room_id;
         assert_eq!(lobby.join(&b, &id, false).await, Err(Code::BadState));
-        assert!(!lobby.dir.lock().await.membership.contains_key(&b.uid()));
+        assert!(!lobby.dir.read().await.membership.contains_key(&b.uid()));
         lobby.join(&b, &id, true).await.unwrap();
         assert_eq!(lobby.join(&b, &id, false).await, Err(Code::BadState));
         lobby.route(&b, Command::Sit(1)).await.unwrap();
@@ -793,6 +795,6 @@ mod tests {
             assert_eq!(deals.len(), 1);
             assert_eq!(deals[0].seat, seat as u32);
         }
-        assert_eq!(lobby.dir.lock().await.rooms.len(), 1);
+        assert_eq!(lobby.dir.read().await.rooms.len(), 1);
     }
 }

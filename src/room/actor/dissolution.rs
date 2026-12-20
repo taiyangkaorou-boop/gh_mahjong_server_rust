@@ -106,12 +106,17 @@ impl Room {
         }
     }
     fn announce_vote(&self, state: &S2cDissolveState) {
-        let env = Envelope::with_body(0, Cmd::S2cDissolveState, Code::Ok, state);
+        let encoded = crate::network::peer::encode_envelope(&Envelope::with_body(
+            0,
+            Cmd::S2cDissolveState,
+            Code::Ok,
+            state,
+        ));
         for uid in self.seats {
             if !self.offline.contains(&uid)
                 && let Some(p) = self.members.get(&uid)
             {
-                p.send(env.clone());
+                p.send_encoded(encoded.clone());
             }
         }
     }

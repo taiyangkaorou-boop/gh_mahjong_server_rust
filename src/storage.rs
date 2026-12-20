@@ -4,6 +4,7 @@ use crate::{
     proto::{FriendItem, S2cFriendSync},
 };
 mod archive;
+mod codec;
 mod journal;
 mod ratings;
 pub use ratings::{Rating, RatingChange, Tier};
@@ -71,6 +72,8 @@ pub(crate) enum SessionGuard {
 const RESOLVE_SESSION: &str = "SELECT uid,name FROM sessions JOIN accounts USING(uid)
     WHERE token_hash=$1 AND expires_at>now()
     AND NOT EXISTS(SELECT 1 FROM bans b WHERE b.uid=sessions.uid AND b.until_at>now())";
+pub(super) type StoredReplay = (Option<Vec<u8>>, sqlx::types::Json<Vec<ReplayFrame>>);
+
 /// 一条可直接交给原客户端解码的 Protobuf 消息，时间相对开局。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplayFrame {
@@ -365,26 +368,65 @@ impl Store {
         }
         Ok(result)
     }
+    pub(super) fn decode_seat_replay(
+        bin: Option<Vec<u8>>,
+        json: sqlx::types::Json<Vec<ReplayFrame>>,
+    ) -> Result<Vec<ReplayFrame>, sqlx::Error> {
+        match bin {
+            Some(bytes) => codec::decode_replay(&bytes),
+            None => Ok(json.0),
+        }
+    }
     /// 在同一事务中写入结算和四份回放，允许按对局编号重试。
     pub async fn save_match(&self, m: &MatchRecord) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         Self::insert_match(&mut tx, m).await?;
         tx.commit().await
     }
+    async fn insert_match_header(
+        tx: &mut sqlx::PgConnection,
+        m: &MatchRecord,
+    ) -> Result<bool, sqlx::Error> {
+        let inserted = sqlx::query(
+            "INSERT INTO matches(match_id,room_id,hu_kind,fan) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+        )
+        .bind(&m.id)
+        .bind(&m.room)
+        .bind(m.hu_kind)
+        .bind(m.fan)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        Ok(inserted != 0)
+    }
+    async fn insert_match_seats(
+        tx: &mut sqlx::PgConnection,
+        m: &MatchRecord,
+    ) -> Result<(), sqlx::Error> {
+        for seat in 0..4 {
+            let encoded = codec::encode_replay(&m.frames[seat]);
+            sqlx::query(
+                "INSERT INTO match_seats(match_id,uid,seat,score,replay,replay_bin) VALUES($1,$2,$3,$4,'[]'::jsonb,$5)",
+            )
+            .bind(&m.id)
+            .bind(m.players[seat])
+            .bind(seat as i16)
+            .bind(m.scores[seat])
+            .bind(encoded)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(())
+    }
     async fn insert_match(
         tx: &mut sqlx::PgConnection,
         m: &MatchRecord,
     ) -> Result<bool, sqlx::Error> {
-        let inserted=sqlx::query("INSERT INTO matches(match_id,room_id,hu_kind,fan) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
-            .bind(&m.id).bind(&m.room).bind(m.hu_kind).bind(m.fan).execute(&mut *tx).await?.rows_affected();
-        if inserted != 0 {
-            for seat in 0..4 {
-                sqlx::query("INSERT INTO match_seats(match_id,uid,seat,score,replay) VALUES($1,$2,$3,$4,$5)")
-                    .bind(&m.id).bind(m.players[seat]).bind(seat as i16).bind(m.scores[seat])
-                    .bind(sqlx::types::Json(&m.frames[seat])).execute(&mut *tx).await?;
-            }
+        let inserted = Self::insert_match_header(tx, m).await?;
+        if inserted {
+            Self::insert_match_seats(tx, m).await?;
         }
-        Ok(inserted != 0)
+        Ok(inserted)
     }
     /// 读取该账号最近一百局的座位和得分。
     pub async fn history(&self, uid: i64) -> Result<Vec<MatchSummary>, sqlx::Error> {
@@ -406,8 +448,8 @@ impl Store {
         id: &str,
         seat: Option<u8>,
     ) -> Result<Option<Vec<ReplayFrame>>, sqlx::Error> {
-        let row: Option<sqlx::types::Json<Vec<ReplayFrame>>> = sqlx::query_scalar(
-            "SELECT target.replay FROM match_seats AS member
+        let row: Option<StoredReplay> = sqlx::query_as(
+            "SELECT target.replay_bin, target.replay FROM match_seats AS member
                  JOIN match_seats AS target ON target.match_id = member.match_id
                    AND target.seat = COALESCE($3, member.seat)
                  WHERE member.match_id = $1 AND member.uid = $2",
@@ -417,7 +459,8 @@ impl Store {
         .bind(seat.map(i16::from))
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|v| v.0))
+        row.map(|(bin, json)| Self::decode_seat_replay(bin, json))
+            .transpose()
     }
 }
 

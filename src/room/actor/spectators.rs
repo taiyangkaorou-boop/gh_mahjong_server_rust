@@ -7,7 +7,7 @@ const MAX_FRAMES: usize = 512;
 struct Delivery {
     due: Instant,
     viewers: Vec<i64>,
-    envelope: Envelope,
+    encoded: axum::body::Bytes,
 }
 
 #[derive(Default)]
@@ -43,7 +43,7 @@ impl Audience {
             });
         }
     }
-    fn enqueue(&mut self, due: Instant, viewers: Vec<i64>, envelope: Envelope) {
+    fn enqueue(&mut self, due: Instant, viewers: Vec<i64>, encoded: axum::body::Bytes) {
         if viewers.is_empty() {
             return;
         }
@@ -54,7 +54,7 @@ impl Audience {
         self.frames.push_back(Delivery {
             due,
             viewers,
-            envelope,
+            encoded,
         });
     }
     pub(super) fn deliver(&mut self, now: Instant, members: &HashMap<i64, Peer>) -> bool {
@@ -67,7 +67,7 @@ impl Audience {
                 if self.delayed(viewer)
                     && let Some(peer) = members.get(&viewer)
                 {
-                    peer.send(frame.envelope.clone());
+                    peer.send_encoded(frame.encoded.clone());
                 }
             }
             sent = true;
@@ -108,7 +108,12 @@ impl Audience {
     ) {
         self.revision = self.revision.saturating_add(1);
         frame.revision = self.revision;
-        let envelope = Envelope::with_body(0, Cmd::S2cWatchFrame, Code::Ok, &frame);
+        let encoded = crate::network::peer::encode_envelope(&Envelope::with_body(
+            0,
+            Cmd::S2cWatchFrame,
+            Code::Ok,
+            &frame,
+        ));
         let mut delayed = Vec::new();
         for (&uid, &mode) in &self.watchers {
             if only.is_some_and(|id| id != uid) {
@@ -117,11 +122,11 @@ impl Audience {
             if mode == WatchMode::Delayed {
                 delayed.push(uid)
             } else if let Some(peer) = members.get(&uid) {
-                peer.send(envelope.clone());
+                peer.send_encoded(encoded.clone());
             }
         }
         // 从玩家可见的时刻计时，不能把存档锁等待折抵为观战延迟。
-        self.enqueue(now + DELAY, delayed, envelope);
+        self.enqueue(now + DELAY, delayed, encoded);
     }
 }
 
@@ -341,10 +346,10 @@ mod tests {
             audience.enqueue(
                 now + DELAY + Duration::from_millis(seq as u64),
                 vec![1],
-                Envelope {
+                crate::network::peer::encode_envelope(&Envelope {
                     seq: seq as u32,
                     ..Default::default()
-                },
+                }),
             );
         }
         assert_eq!(audience.frames.len(), MAX_FRAMES);

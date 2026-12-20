@@ -68,36 +68,39 @@ fn hand_stats(row: &PgRow) -> Result<HandStats, sqlx::Error> {
 }
 
 impl Store {
-    /// 同一查询读取总计、按玩法拆分和整场名次，不加载手牌或回放正文。
+    /// 读取增量维护的个人汇总表，仅访问最多 6 条玩法记录与 1 条整场记录。
     pub async fn player_stats(&self, uid: i64) -> Result<PlayerStats, sqlx::Error> {
-        // 本服点和时另外两家只付 8 分，放铳者额外支付番数。错和补偿分不能当作和牌。
-        let rows=sqlx::query("WITH personal AS (
-            SELECT COALESCE(mm.mode,CASE WHEN h.ranked THEN 5 WHEN h.hand IS NOT NULL THEN 1 ELSE 0 END)::smallint AS mode,
-                   hu_kind,fan,score,(hu_kind BETWEEN 1 AND 3 AND score>0) AS won
-              FROM matches JOIN match_seats USING(match_id)
-              LEFT JOIN match_modes mm USING(match_id)
-              LEFT JOIN competition_hands h USING(match_id)
-              WHERE uid=$1 AND $1>0
-        ), sections AS (
-            SELECT mode, count(*) AS hands, count(*) FILTER(WHERE won) AS wins,
-                count(*) FILTER(WHERE won AND hu_kind=1) AS self_draws,
-                count(*) FILTER(WHERE won AND hu_kind=2) AS discard_wins,
-                count(*) FILTER(WHERE won AND hu_kind=3) AS rob_kong_wins,
-                count(*) FILTER(WHERE hu_kind=0) AS draws,
-                count(*) FILTER(WHERE hu_kind=2 AND score < -8) AS dealt_in,
-                count(*) FILTER(WHERE hu_kind=3 AND score < -8) AS robbed_kongs,
-                count(*) FILTER(WHERE hu_kind=4 AND score<0) AS false_hu,
-                COALESCE(sum(score),0) AS total_score,
-                COALESCE(sum(fan) FILTER(WHERE won),0) AS fan_sum,
-                COALESCE(max(fan) FILTER(WHERE won),0) AS max_fan
-                FROM personal GROUP BY GROUPING SETS ((),(mode))
-        ), competitions AS (
-            SELECT count(*) AS completed,
-                   count(*) FILTER(WHERE placement=1) AS first_places
-              FROM competition_scores WHERE uid=$1 AND $1>0 AND standard_twelfths IS NOT NULL
+        let rows = sqlx::query(
+            "WITH personal AS (
+                SELECT mode, hands, wins, self_draws, discard_wins, rob_kong_wins,
+                       draws, dealt_in, robbed_kongs, false_hu, total_score, fan_sum, max_fan
+                  FROM player_mode_stats
+                 WHERE uid = $1 AND $1 > 0
+            ), sections AS (
+                SELECT mode,
+                       COALESCE(sum(hands), 0)::bigint AS hands,
+                       COALESCE(sum(wins), 0)::bigint AS wins,
+                       COALESCE(sum(self_draws), 0)::bigint AS self_draws,
+                       COALESCE(sum(discard_wins), 0)::bigint AS discard_wins,
+                       COALESCE(sum(rob_kong_wins), 0)::bigint AS rob_kong_wins,
+                       COALESCE(sum(draws), 0)::bigint AS draws,
+                       COALESCE(sum(dealt_in), 0)::bigint AS dealt_in,
+                       COALESCE(sum(robbed_kongs), 0)::bigint AS robbed_kongs,
+                       COALESCE(sum(false_hu), 0)::bigint AS false_hu,
+                       COALESCE(sum(total_score), 0)::bigint AS total_score,
+                       COALESCE(sum(fan_sum), 0)::bigint AS fan_sum,
+                       COALESCE(max(max_fan), 0)::integer AS max_fan
+                  FROM personal
+                 GROUP BY GROUPING SETS ((), (mode))
+            ), competitions AS (
+                SELECT COALESCE((SELECT completed_series FROM player_series_stats WHERE uid = $1 AND $1 > 0), 0)::bigint AS completed,
+                       COALESCE((SELECT first_places FROM player_series_stats WHERE uid = $1 AND $1 > 0), 0)::bigint AS first_places
+            )
+            SELECT * FROM sections CROSS JOIN competitions ORDER BY mode NULLS FIRST",
         )
-        SELECT * FROM sections CROSS JOIN competitions ORDER BY mode NULLS FIRST")
-            .bind(uid).fetch_all(&self.pool).await?;
+        .bind(uid)
+        .fetch_all(&self.pool)
+        .await?;
         let (total, sections) = rows.split_first().ok_or(sqlx::Error::RowNotFound)?;
         let completed_series = total.try_get("completed")?;
         let first_places = total.try_get("first_places")?;

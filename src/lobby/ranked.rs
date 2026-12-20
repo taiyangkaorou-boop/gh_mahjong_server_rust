@@ -89,7 +89,7 @@ impl Lobby {
         if !matches!(hands, 4 | 8 | 16) {
             return Err(Code::BadAction);
         }
-        let mut dir = self.dir.lock().await;
+        let mut dir = self.dir.write().await;
         Self::prune(&mut dir);
         let uid = p.uid();
         if dir.closing || !Self::current(&dir, p) || dir.membership.contains_key(&uid) {
@@ -115,7 +115,7 @@ impl Lobby {
     /// 每轮最多组八桌，首盘持久化由各房间独立完成。满服时所有人保留排队位置。
     pub async fn match_ranked(&self, now: Instant) {
         for _ in 0..8 {
-            let mut dir = self.dir.lock().await;
+            let mut dir = self.dir.write().await;
             if dir.closing || dir.ranked.len() < 4 {
                 return;
             }
@@ -235,16 +235,16 @@ mod tests {
             .decode_body::<S2cMatchState>()
             .unwrap();
         assert!(q.queued && q.ranked && q.total_hands == 8);
-        assert_eq!(lobby.dir.lock().await.ranked[0].rating, 1500);
+        assert_eq!(lobby.dir.read().await.ranked[0].rating, 1500);
         lobby.matchmaking(&new, false, 7, false).await.unwrap();
-        assert!(lobby.dir.lock().await.ranked.is_empty());
+        assert!(lobby.dir.read().await.ranked.is_empty());
         lobby.matchmaking(&new, true, 8, false).await.unwrap();
         assert_eq!(
             lobby.join_ranked(&new, 4, 1500, 9).await,
             Err(Code::BadState)
         );
         assert!(lobby.disconnect(&new).await);
-        assert!(lobby.dir.lock().await.queue.is_empty());
+        assert!(lobby.dir.read().await.queue.is_empty());
     }
 
     #[tokio::test]
@@ -261,7 +261,7 @@ mod tests {
             inboxes.push(rx);
         }
         lobby.match_ranked(Instant::now()).await;
-        let dir = lobby.dir.lock().await;
+        let dir = lobby.dir.read().await;
         assert_eq!(dir.rooms.len(), 1);
         assert_eq!(
             dir.ranked.iter().map(|e| e.uid).collect::<Vec<_>>(),

@@ -50,7 +50,21 @@ pub struct Rating {
 }
 
 impl Store {
-    /// 以已归档的四家终局成绩为唯一依据。原版历史无需重复入账，事务回滚也不会留下孤立积分。
+    /// 排位匹配仅需当前积分，走主键直查。
+    pub async fn current_rating(&self, uid: i64) -> Result<i32, sqlx::Error> {
+        if uid <= 0 {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        Ok(
+            sqlx::query_scalar::<_, i32>("SELECT rating FROM player_ratings WHERE uid=$1")
+                .bind(uid)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(INITIAL),
+        )
+    }
+
+    /// 以触发器维护的汇总表读取个人当前积分和最近二十场排位变动。
     pub async fn rating(&self, uid: i64) -> Result<Rating, sqlx::Error> {
         let mut conn = self.pool.acquire().await?;
         rating_on(&mut conn, uid).await
@@ -61,46 +75,38 @@ async fn rating_on(db: &mut PgConnection, uid: i64) -> Result<Rating, sqlx::Erro
     if uid <= 0 {
         return Err(sqlx::Error::RowNotFound);
     }
-    // 同一盘每一对选手一加一减，同分为零。累计窗口先覆盖全部有效历史，然后截取最近 20 条。
-    let rows=sqlx::query(
-        "WITH results AS (
-             SELECT h.competition_id,h.match_id,m.finished_at,s.placement,
-                    sum(CASE WHEN s.total>other.total THEN 8 WHEN s.total<other.total THEN -8 ELSE 0 END) AS delta
-             FROM competition_scores s JOIN competition_hands h USING(match_id)
-             JOIN matches m USING(match_id) JOIN competition_scores other USING(match_id)
-             LEFT JOIN competition_formats f USING(competition_id)
-             WHERE s.uid=$1 AND h.ranked AND h.hand=COALESCE(f.total_hands,16) AND s.standard_twelfths IS NOT NULL
-               AND NOT EXISTS(SELECT 1 FROM competition_dissolutions d WHERE d.competition_id=h.competition_id)
-               AND h.hand=(SELECT count(*) FROM competition_hands k WHERE k.competition_id=h.competition_id AND k.ranked)
-             GROUP BY h.competition_id,h.match_id,m.finished_at,s.placement
-             HAVING count(*)=4 AND count(other.standard_twelfths)=4
-         ), changes AS (
-             SELECT competition_id,placement,delta::integer AS delta,
-                    row_number() OVER w AS played,
-                    ($2::bigint+sum(delta) OVER w)::integer AS after_rating
-               FROM results WINDOW w AS (ORDER BY finished_at,match_id ROWS UNBOUNDED PRECEDING)
-         ) SELECT * FROM changes ORDER BY played DESC LIMIT 20"
-    ).bind(uid).bind(i64::from(INITIAL)).fetch_all(db).await?;
-    let rated_series = rows
-        .first()
-        .map(|r| r.try_get("played"))
-        .transpose()?
-        .unwrap_or(0);
+    let summary: Option<(i32, i64)> =
+        sqlx::query_as("SELECT rating, rated_series FROM player_ratings WHERE uid=$1")
+            .bind(uid)
+            .fetch_optional(&mut *db)
+            .await?;
+    let (rating, rated_series) = summary.unwrap_or((INITIAL, 0));
+    let rows = sqlx::query(
+        "SELECT competition_id, placement, delta
+           FROM player_rating_events
+          WHERE uid=$1
+          ORDER BY finished_at DESC, match_id DESC
+          LIMIT 20",
+    )
+    .bind(uid)
+    .fetch_all(&mut *db)
+    .await?;
     let mut recent = Vec::with_capacity(rows.len());
+    let mut after = rating;
     for row in rows {
-        let after: i32 = row.try_get("after_rating")?;
         let delta: i32 = row.try_get("delta")?;
+        let before = after
+            .checked_sub(delta)
+            .ok_or_else(super::journal::conflict)?;
         recent.push(RatingChange {
             series_id: row.try_get("competition_id")?,
             place: row.try_get("placement")?,
-            before: after
-                .checked_sub(delta)
-                .ok_or_else(super::journal::conflict)?,
+            before,
             delta,
             after,
         });
+        after = before;
     }
-    let rating = recent.first().map_or(INITIAL, |c| c.after);
     Ok(Rating {
         rating,
         tier: rating.into(),
@@ -194,6 +200,65 @@ mod tests {
         assert_eq!(total, INITIAL * 4);
         assert!(rating_on(&mut tx, -1).await.is_err());
         tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable GBMJ_TEST_DATABASE_URL"]
+    async fn summary_tables_backfill_matches_live_triggers() -> anyhow::Result<()> {
+        let store = Store::open(&std::env::var("GBMJ_TEST_DATABASE_URL")?).await?;
+        let mut tx = store.pool.begin().await?;
+        let prefix = format!("bf{:012x}", rand::random::<u64>() >> 16);
+        let mut players = Vec::new();
+        for n in 0..4 {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO accounts(name,pass_hash) VALUES ($1,'!') RETURNING uid",
+            )
+            .bind(format!("{prefix}{n}"))
+            .fetch_one(&mut *tx)
+            .await?;
+            players.push(id);
+        }
+        // Build a complete 16-hand ranked series and verify live trigger output.
+        for hand in 1..=16 {
+            let mid = format!("{prefix}-h{hand}");
+            sqlx::query(
+                "INSERT INTO matches(match_id,room_id,hu_kind,fan) VALUES($1,'000001',1,8)",
+            )
+            .bind(&mid)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO competition_hands(match_id,competition_id,hand,ranked) VALUES($1,$2,$3,TRUE)")
+                .bind(&mid)
+                .bind(format!("{prefix}-s1"))
+                .bind(hand)
+                .execute(&mut *tx)
+                .await?;
+            for (seat, (&uid, &score)) in players.iter().zip([24, -8, -8, -8].iter()).enumerate() {
+                sqlx::query("INSERT INTO match_seats(match_id,uid,seat,score,replay) VALUES($1,$2,$3,$4,'[]'::jsonb)")
+                    .bind(&mid)
+                    .bind(uid)
+                    .bind(seat as i16)
+                    .bind(score)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("INSERT INTO competition_scores(match_id,uid,total,placement,standard_twelfths) VALUES($1,$2,$3,$4,$5)")
+                    .bind(&mid)
+                    .bind(uid)
+                    .bind(score * hand)
+                    .bind(if seat == 0 { 1i16 } else { 2i16 })
+                    .bind((hand == 16).then_some(if seat == 0 { 48i32 } else { 12i32 }))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        let live = rating_on(&mut tx, players[0]).await?;
+        assert_eq!((live.rating, live.rated_series), (1524, 1));
+        tx.rollback().await?;
+        assert_eq!(
+            store.current_rating(players[0]).await.unwrap_or(INITIAL),
+            INITIAL
+        );
         Ok(())
     }
 }

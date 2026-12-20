@@ -378,8 +378,8 @@ impl Store {
             .await
     }
 
-    /// 在同一归档事务中记录比赛进度及达到阈值的复核项。
-    pub(super) async fn archive_competition(
+    /// 在同一归档事务中先写入比赛场次行，使随后插入的座位直接命中最终玩法分类。
+    pub(super) async fn archive_competition_hand(
         &self,
         tx: &mut PgConnection,
         m: &MatchRecord,
@@ -426,15 +426,38 @@ impl Store {
                 .copied()
                 .filter(|_| ron);
             sqlx::query("INSERT INTO competition_hands(match_id,competition_id,hand,ranked,winner,discarder) VALUES($1,$2,$3,$4,$5,$6)")
-                    .bind(&m.id).bind(&v.id).bind(v.hand as i16).bind(v.ranked).bind(winner).bind(source).execute(&mut *tx).await?;
+                .bind(&m.id).bind(&v.id).bind(v.hand as i16).bind(v.ranked).bind(winner).bind(source).execute(&mut *tx).await?;
+        }
+        Ok(())
+    }
+
+    /// 写入比赛累计分与单向放铳复核项。
+    pub(super) async fn archive_competition_scores(
+        &self,
+        tx: &mut PgConnection,
+        m: &MatchRecord,
+        result: &S2cSettle,
+    ) -> Result<(), sqlx::Error> {
+        if let Some(v) = &result.competition {
             for (s, uid) in m.players.iter().enumerate() {
                 sqlx::query("INSERT INTO competition_scores(match_id,uid,total,placement,standard_twelfths) VALUES($1,$2,$3,$4,$5)")
-                        .bind(&m.id).bind(uid).bind(v.totals[s]).bind(v.ranks[s] as i16)
-                        .bind(v.standard_twelfths.get(s).map(|&n|n as i32)).execute(&mut *tx).await?;
+                    .bind(&m.id).bind(uid).bind(v.totals[s]).bind(v.ranks[s] as i16)
+                    .bind(v.standard_twelfths.get(s).map(|&n|n as i32)).execute(&mut *tx).await?;
             }
+            let ron = matches!(result.hu_kind, 2 | 3);
+            let winner = m
+                .players
+                .get(result.winner as usize)
+                .copied()
+                .filter(|_| ron);
+            let source = m
+                .players
+                .get(result.discarder as usize)
+                .copied()
+                .filter(|_| ron);
             if let (Some(actor), Some(target)) = (source, winner) {
                 let count:i64=sqlx::query_scalar("SELECT count(*) FROM competition_hands WHERE competition_id=$1 AND discarder=$2 AND winner=$3")
-                        .bind(&v.id).bind(actor).bind(target).fetch_one(&mut *tx).await?;
+                    .bind(&v.id).bind(actor).bind(target).fetch_one(&mut *tx).await?;
                 if count >= i64::from(self.policy.discards_per_game) {
                     Self::alert(
                         tx,
@@ -508,18 +531,26 @@ impl Store {
         Ok(())
     }
 
-    /// 排行榜仅统计四真人匹配整场结算，前百名外仍提供本人名次。
+    /// 排行榜读取增量维护的汇总表，前百名外仍提供本人名次。
     pub(crate) async fn rankings(&self, uid: i64) -> Result<Vec<Ranking>, sqlx::Error> {
         let rows: Vec<(i64, String, i64, i64, i64)> = sqlx::query_as(
-            "WITH totals AS (
-            SELECT s.uid,sum(s.standard_twelfths)::bigint AS points,count(*) AS games
-            FROM competition_scores s JOIN competition_hands h USING(match_id)
-            WHERE h.ranked AND h.hand=16 AND s.standard_twelfths IS NOT NULL GROUP BY s.uid
-        ), ranked AS (SELECT *,rank() OVER (ORDER BY points DESC) AS place FROM totals),
-        leaders AS (SELECT * FROM ranked ORDER BY place,uid LIMIT 100)
-        SELECT uid,name,points,games,place FROM
-        (SELECT * FROM leaders UNION SELECT * FROM ranked WHERE uid=$1) q JOIN accounts USING(uid)
-        ORDER BY place,uid",
+            "WITH leaders AS (
+                SELECT uid, standard_twelfths, games,
+                       rank() OVER (ORDER BY standard_twelfths DESC) AS place
+                  FROM official_ranking_totals
+                 ORDER BY standard_twelfths DESC, uid ASC
+                 LIMIT 100
+            ), self_row AS (
+                SELECT o.uid, o.standard_twelfths, o.games,
+                       1 + (SELECT count(*) FROM official_ranking_totals b
+                             WHERE b.standard_twelfths > o.standard_twelfths) AS place
+                  FROM official_ranking_totals o
+                 WHERE o.uid = $1
+            )
+            SELECT uid, name, standard_twelfths, games, place
+              FROM (SELECT * FROM leaders UNION SELECT * FROM self_row) q
+              JOIN accounts USING(uid)
+             ORDER BY place, uid",
         )
         .bind(uid)
         .fetch_all(&self.pool)
