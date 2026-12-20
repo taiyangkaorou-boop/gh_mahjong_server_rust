@@ -19,7 +19,7 @@ cargo run --locked --release
 
 `GET /healthz` 返回 `ok`。设置非空管理令牌后，访问 `/gm` 可查看在线人数、队列、房间和归档异常，给单局房间添加指定难度的电脑，复核举报和告警，封禁或解封账号。房主入座、所有座位准备后由房主开局。
 
-也可以把配置文件路径作为第一个参数传给程序，例如 `cargo run --release -- server.toml`。TOML 支持 `listen`、`database_url`、`gm_token`、`max_rooms`、`max_connections` 和 [policy 段位与告警策略](docs/release_v0_2_0.md)。上述三个环境变量分别覆盖文件里的相应设置。默认监听 `0.0.0.0:8080`，房间上限 2000，连接上限 10000。
+也可以把配置文件路径作为第一个参数传给程序，例如 `cargo run --release -- server.toml`。TOML 支持 `listen`、`database_url`、`gm_token`、`max_rooms`、`max_connections`、`auto_pass_ms`（默认 `250`，`0` 关闭）、`db_max_connections`（默认 `32`，范围 `4..=512`）、`db_synchronous_commit`（默认 `true`）和 [policy 段位与告警策略](docs/release_v0_2_0.md)。上述三个环境变量分别覆盖文件里的相应设置。默认监听 `0.0.0.0:8080`，房间上限 2000，连接上限 10000。
 
 ## 日志与故障定位
 
@@ -40,7 +40,7 @@ cargo run --locked --release
 ## 客户端接口
 
 - `POST /v1/register` 和 `POST /v1/login` 接收含 `user`、`pass` 的 JSON。登录返回 `uid`、`token`。客户端连接 `/ws` 后在 8 秒内发送 `C2S_AUTH`。一个 WebSocket 二进制消息承载一个 `Envelope`。
-- 手动建房、入座、准备、动作和结算沿用旧协议。匹配客户端可发送空消息 `C2S_MATCH_JOIN`（50）或 `C2S_MATCH_CANCEL`（51）。服务端用 `S2C_MATCH_STATE`（52）告知排队状态，凑齐四人后按排队顺序落座并直接发牌。
+- 手动建房、入座、准备、动作和结算沿用旧协议。弃牌或加杠后默认 `auto_pass_ms`（250 ms）自动为仅能选“过”的未响应座位过牌；旧客户端补发同回合一次“过”会被静默接受。匹配客户端可发送空消息 `C2S_MATCH_JOIN`（50）或 `C2S_MATCH_CANCEL`（51）。服务端用 `S2C_MATCH_STATE`（52）告知排队状态，凑齐四人后按排队顺序落座并直接发牌。
 - 新客户端重连认证后发送 `C2S_GAME_SYNC`（84）。回复 `S2C_GAME_SNAPSHOT`（85）包含自己的手牌、公开牌面、阶段、回合号、计时和本人合法动作。对手暗杠只显示类型。旧客户端继续接收原房间状态和对局事件。
 - `GET /v1/matches` 返回本人最近 100 盘战绩。`GET /v1/replays/{match_id}` 默认返回本人视角，加 `?seat=0` 至 `?seat=3` 可分别读取东、南、西、北家的视角。请求使用 `Authorization: Bearer <token>`。结算归档后仅参赛者可读，另可在整场结束后由参赛者主动分享给持码的登录用户。未登录返回 401，非法座位返回 400，未获授权或没有记录返回 404。
 - 四个视角逐帧对齐，切换时保留数组下标，同一毫秒可能有多帧。`at_ms` 是距开局的毫秒数，`envelope` 是与实时消息相同的 Protobuf 字节数组。新牌谱的可选 JSON 字段 `private_tile` 使用协议牌值，仅出现在庄家视角的发牌帧（补花后的开局进张）和暗杠者视角的暗杠帧（实际杠牌）。其他玩家的摸牌在该视角中仍然盖住。旧牌谱也可切换座位，遇到缺少牌值的暗杠应保留未知状态。

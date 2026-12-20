@@ -233,6 +233,41 @@ impl Game {
     pub(super) fn awaiting(&self, seat: usize) -> bool {
         self.waiting(seat)
     }
+    pub(super) fn responding(&self) -> bool {
+        matches!(self.phase, Phase::Response | Phase::RobKong)
+    }
+    /// 仅判断当前响应窗口中该座位是否存在除“过”以外的合法动作。
+    pub(super) fn has_playable_claim(&self, seat: usize) -> Result<bool, GameError> {
+        if !self.responding() || !self.waiting(seat) {
+            return Ok(false);
+        }
+        let p = &self.players[seat];
+        if self.phase == Phase::Response && !self.wall.is_empty() {
+            let options = ffi::meld_options(
+                &p.hand,
+                &p.melds,
+                self.offered,
+                seat == (self.current + 1) % 4,
+            )?;
+            if !options.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(self.count_fan(seat)?.can_win())
+    }
+    /// 收集当前窗口中所有仅能选择“过”的待响应座位。
+    pub(super) fn unplayable_responders(&self) -> Result<Vec<usize>, GameError> {
+        if !self.responding() {
+            return Ok(Vec::new());
+        }
+        let mut seats = Vec::new();
+        for seat in 0..4 {
+            if self.waiting(seat) && !self.has_playable_claim(seat)? {
+                seats.push(seat);
+            }
+        }
+        Ok(seats)
+    }
     /// 取所有等待座位的最早托管时刻。
     pub fn deadline(&self) -> Option<Instant> {
         (0..4)
@@ -470,6 +505,39 @@ impl Game {
         act: C2sAction,
         now: Instant,
     ) -> Result<Vec<SeatFrame>, GameError> {
+        let (kind, early_return) = self.validate_action(seat, act)?;
+        if early_return {
+            self.clock.consume(seat, now);
+            self.claims[seat] = Some(act);
+            return Ok(Vec::new());
+        }
+        let mut next = self.clone();
+        let events = next.commit_action(seat, kind, act, now)?;
+        *self = next;
+        Ok(events)
+    }
+
+    /// 在调用方已持有的草稿副本上原地应用动作，避免双倍克隆状态机。
+    pub(super) fn apply_mut(
+        &mut self,
+        seat: usize,
+        act: C2sAction,
+        now: Instant,
+    ) -> Result<Vec<SeatFrame>, GameError> {
+        let (kind, early_return) = self.validate_action(seat, act)?;
+        if early_return {
+            self.clock.consume(seat, now);
+            self.claims[seat] = Some(act);
+            return Ok(Vec::new());
+        }
+        self.commit_action(seat, kind, act, now)
+    }
+
+    fn validate_action(
+        &self,
+        seat: usize,
+        act: C2sAction,
+    ) -> Result<(ActionType, bool), GameError> {
         if seat >= 4 || act.turn_id != self.turn || self.phase == Phase::Over {
             return Err(GameError::BadAction);
         }
@@ -499,24 +567,28 @@ impl Game {
             return Err(GameError::BadAction);
         }
         // 尚有其他玩家未响应时只登记本次响应，牌墙与四家手牌无需复制。
-        if self.phase != Phase::SelfAct && (0..4).any(|other| other != seat && self.waiting(other))
-        {
-            self.clock.consume(seat, now);
-            self.claims[seat] = Some(act);
-            return Ok(Vec::new());
-        }
-        let mut next = self.clone();
-        next.clock.consume(seat, now);
+        let early_return = self.phase != Phase::SelfAct
+            && (0..4).any(|other| other != seat && self.waiting(other));
+        Ok((kind, early_return))
+    }
+
+    fn commit_action(
+        &mut self,
+        seat: usize,
+        kind: ActionType,
+        act: C2sAction,
+        now: Instant,
+    ) -> Result<Vec<SeatFrame>, GameError> {
+        self.clock.consume(seat, now);
         let mut events = Vec::new();
         if self.phase == Phase::SelfAct {
-            next.apply_self(seat, kind, act.tile, now, &mut events)?;
+            self.apply_self(seat, kind, act.tile, now, &mut events)?;
         } else {
-            next.claims[seat] = Some(act);
-            if !(0..4).any(|s| next.waiting(s)) {
-                next.resolve(now, &mut events)?;
+            self.claims[seat] = Some(act);
+            if !(0..4).any(|s| self.waiting(s)) {
+                self.resolve(now, &mut events)?;
             }
         }
-        *self = next;
         Ok(events)
     }
 

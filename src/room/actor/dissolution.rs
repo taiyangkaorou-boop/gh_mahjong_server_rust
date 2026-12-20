@@ -145,6 +145,7 @@ impl Room {
         let wait = committed.saturating_duration_since(now);
         if let (Some(r), Some(elapsed)) = (&mut self.game, elapsed) {
             r.checkpoint(elapsed, committed);
+            r.dirty_vote_clock = true;
         }
         if let Some((end, _)) = &mut self.between {
             *end += wait;

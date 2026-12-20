@@ -28,6 +28,7 @@ pub(crate) struct Lobby {
     dir: Arc<Mutex<Directory>>,
     backend: Backend,
     max_rooms: usize,
+    auto_pass: Option<Duration>,
 }
 /// 目录计数取自同一个快照，房间明细仅包含在时限内响应的桌。
 #[derive(serde::Serialize)]
@@ -48,7 +49,12 @@ impl Lobby {
             dir: Default::default(),
             backend,
             max_rooms,
+            auto_pass: Some(Duration::from_millis(250)),
         }
+    }
+    pub fn with_auto_pass(mut self, delay: Option<Duration>) -> Self {
+        self.auto_pass = delay;
+        self
     }
     /// 恢复索引后才开始接受连接。错误日志需要人工检查，不能静默开一盘新牌。
     pub async fn restore(&self, store: &crate::storage::Store) -> anyhow::Result<usize> {
@@ -75,7 +81,7 @@ impl Lobby {
                     "player in conflicting active rooms"
                 );
             }
-            let room = RoomHandle::restore(self.backend.clone(), h, &moves)?;
+            let room = RoomHandle::restore(self.backend.clone(), h, &moves, self.auto_pass)?;
             tracing::info!(room_id=%id,steps=moves.len(),"recovered room");
             prepared.push((id, room));
         }
@@ -270,6 +276,7 @@ impl Lobby {
                 reserve,
                 sixteen,
                 self.backend.clone(),
+                self.auto_pass,
             ),
         ))
     }
@@ -618,6 +625,7 @@ mod tests {
             Duration::from_secs(20),
             false,
             Backend::Memory,
+            Some(Duration::from_millis(250)),
         );
         lobby.discard_unopened(&id, &stale).await;
         let current = Lobby::room(&*lobby.dir.lock().await, owner.uid()).unwrap();

@@ -53,6 +53,17 @@ async fn maintain_settlements(store: &Store) {
     }
 }
 
+async fn maintain_table_pairs(store: &Store) {
+    let mut tick = tokio::time::interval(Duration::from_secs(600));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if let Err(err) = store.prune_table_pairs().await {
+            tracing::warn!(error=%err,"table pair cleanup failed");
+        }
+    }
+}
+
 /// 恢复活动牌局后接入玩家，退出前等待各房间最后一笔事务完成。
 pub async fn serve(
     listener: TcpListener,
@@ -61,9 +72,13 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     cfg.validate()?;
-    let mut store = store.with_policy(cfg.policy);
+    let mut store = store
+        .with_policy(cfg.policy)
+        .with_synchronous_commit(cfg.db_synchronous_commit);
     let mut lease = store.acquire_rooms().await?;
-    let lobby = Lobby::new(Backend::Postgres(store.clone()), cfg.max_rooms);
+    let auto_pass = (cfg.auto_pass_ms > 0).then(|| Duration::from_millis(cfg.auto_pass_ms));
+    let lobby =
+        Lobby::new(Backend::Postgres(store.clone()), cfg.max_rooms).with_auto_pass(auto_pass);
     store.retry_settlements(true).await?;
     let restored = lobby.restore(&store).await?;
     let state = Server {
@@ -117,13 +132,16 @@ pub async fn serve(
         tokio::pin!(shutdown);
         let retry = maintain_settlements(&store);
         let ranked=maintain_ranked(&lobby);
+        let cleanup = maintain_table_pairs(&store);
         tokio::pin!(ranked);
         tokio::pin!(retry);
+        tokio::pin!(cleanup);
         loop {
             tokio::select! {
                 _=&mut shutdown=>break,
                 _=&mut retry=>break,
                 _=&mut ranked=>break,
+                _=&mut cleanup=>break,
                 _=tokio::time::sleep(Duration::from_secs(5))=>{
                     if !matches!(tokio::time::timeout(Duration::from_secs(5),sqlx::Connection::ping(&mut lease)).await,Ok(Ok(()))){
                         tracing::error!("database ownership connection lost, stopping server");

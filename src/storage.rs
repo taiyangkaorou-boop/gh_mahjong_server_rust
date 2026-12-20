@@ -47,6 +47,7 @@ pub struct Store {
     password_slots: Arc<Semaphore>,
     policy: Policy,
     room_generation: i64,
+    synchronous_commit: bool,
     pub(crate) incidents: crate::telemetry::operations::Incidents,
 }
 
@@ -124,8 +125,12 @@ fn valid_credentials(name: &str, pass: &str) -> bool {
 impl Store {
     /// 连接新库并在事务内初始化表。已有数据在重启时保留。
     pub async fn open(url: &str) -> Result<Self, sqlx::Error> {
+        Self::open_with_pool(url, 32).await
+    }
+    /// 使用指定连接池上限连接数据库并在事务内初始化表。
+    pub async fn open_with_pool(url: &str, max_connections: u32) -> Result<Self, sqlx::Error> {
         let pool = PgPoolOptions::new()
-            .max_connections(24)
+            .max_connections(max_connections.clamp(4, 512))
             .connect(url)
             .await?;
         let mut tx = pool.begin().await?;
@@ -141,8 +146,13 @@ impl Store {
             password_slots: Arc::new(Semaphore::new(8)),
             policy: Policy::default(),
             room_generation: 0,
+            synchronous_commit: true,
             incidents: Default::default(),
         })
+    }
+    pub(crate) fn with_synchronous_commit(mut self, enabled: bool) -> Self {
+        self.synchronous_commit = enabled;
+        self
     }
     pub(crate) async fn storage_health(&self) -> Result<StorageHealth, sqlx::Error> {
         let (checkpoints, pending, retrying, oldest_pending_sec) = sqlx::query_as(

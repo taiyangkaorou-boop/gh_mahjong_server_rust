@@ -248,7 +248,7 @@ mod tests {
             ballot: vec![],
             vote_elapsed: None,
         };
-        let room = RoomHandle::restore(Backend::Memory, header, &[])
+        let room = RoomHandle::restore(Backend::Memory, header, &[], None)
             .unwrap()
             .launch(Instant::now());
         let mut inboxes = Vec::new();

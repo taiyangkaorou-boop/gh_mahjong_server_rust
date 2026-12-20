@@ -26,7 +26,7 @@ async fn main() -> ExitCode {
 async fn run() -> anyhow::Result<()> {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
     let cfg = Config::load(path.as_deref()).context("load server configuration")?;
-    let store = Store::open(&cfg.database_url)
+    let store = Store::open_with_pool(&cfg.database_url, cfg.db_max_connections)
         .await
         .map_err(|error| match error {
             sqlx::Error::Configuration(_) => {

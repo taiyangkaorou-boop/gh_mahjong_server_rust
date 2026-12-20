@@ -126,6 +126,9 @@ pub(super) struct Round {
     pub id: String,
     pub frames: [Vec<ReplayFrame>; 4],
     pub step: i32,
+    pub auto_pass_at: Option<Instant>,
+    pub dirty_vote_clock: bool,
+    waits_cache: [Option<(u32, Vec<WaitHint>)>; 4],
     // 以本次启动的单调时钟为锚点，不将进程内 Instant 写入数据库。
     base: Instant,
     resumed: Instant,
@@ -163,6 +166,9 @@ impl Round {
             id: h.id.clone(),
             frames: Default::default(),
             step: 0,
+            auto_pass_at: None,
+            dirty_vote_clock: false,
+            waits_cache: Default::default(),
             base: now,
             resumed: now,
             elapsed: Duration::ZERO,
@@ -194,8 +200,36 @@ impl Round {
             }
             // 只推进逻辑时钟，不生成虚构动作或向四份回放插入投票帧。
             r.elapsed = elapsed;
+            r.dirty_vote_clock = true;
+        }
+        if !h.ballot.is_empty() {
+            r.dirty_vote_clock = true;
         }
         Ok(r)
+    }
+
+    pub fn cached_waits(&self, seat: usize) -> Option<&[WaitHint]> {
+        let (turn, hints) = self.waits_cache.get(seat)?.as_ref()?;
+        (*turn == self.game.turn()).then_some(hints.as_slice())
+    }
+    pub fn cache_waits(&mut self, seat: usize, turn: u32, hints: Vec<WaitHint>) {
+        if seat < 4 && turn == self.game.turn() {
+            self.waits_cache[seat] = Some((turn, hints));
+        }
+    }
+    pub fn sync_auto_pass(&mut self, delay: Option<Duration>, prev_turn: u32, now: Instant) {
+        if !self.game.responding() {
+            self.auto_pass_at = None;
+        } else if self.game.turn() != prev_turn {
+            self.auto_pass_at = delay.map(|d| now + d);
+        }
+    }
+    pub fn arm_auto_pass(&mut self, delay: Option<Duration>, now: Instant) {
+        self.auto_pass_at = if self.game.responding() {
+            delay.map(|d| now + d)
+        } else {
+            None
+        };
     }
 
     pub fn resume(&mut self, now: Instant) {

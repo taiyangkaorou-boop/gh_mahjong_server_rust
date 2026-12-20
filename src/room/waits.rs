@@ -54,8 +54,24 @@ pub(super) fn own_hand(view: &S2cGameSnapshot) -> Result<(Vec<Tile>, Vec<Meld>),
     Ok((hand, melds))
 }
 
-/// 只报告常规条件下达到起和门槛的摸、和方式；海底、杠上等由实际窗口裁定。
-pub(super) fn hints(view: &S2cGameSnapshot) -> Result<Vec<WaitHint>, RuleError> {
+/// 已经过 `waits()` 初筛且尚有未见张的听口候选，可独立移出异步线程做算番复核。
+pub(super) struct WaitBatch {
+    melds: Vec<Meld>,
+    seat: u8,
+    prevailing: u8,
+    public: [u8; 256],
+    known: [u8; 256],
+    entries: Vec<(u32, Vec<Tile>, Vec<Tile>)>,
+}
+
+impl WaitBatch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// 仅执行轻量初筛与未见张过滤；非听牌局面直接返回空批次，无需切换阻塞线程。
+pub(super) fn collect_candidates(view: &S2cGameSnapshot) -> Result<WaitBatch, RuleError> {
     let (hand, melds) = own_hand(view)?;
     let mut public = [0u8; 256];
     let mut known = [0u8; 256];
@@ -104,7 +120,9 @@ pub(super) fn hints(view: &S2cGameSnapshot) -> Result<Vec<WaitHint>, RuleError> 
     };
     discards.sort_unstable();
     discards.dedup();
-    let mut out = Vec::new();
+    let prevailing = (view.wind - 0x41) as u8;
+    let seat = view.seat as u8;
+    let mut entries = Vec::new();
     for discard in discards {
         let mut standing = hand.clone();
         if discard != 0 {
@@ -114,26 +132,60 @@ pub(super) fn hints(view: &S2cGameSnapshot) -> Result<Vec<WaitHint>, RuleError> 
                 .ok_or(RuleError::InvalidHand)?;
             standing.remove(i);
         }
-        let mut ctx = HandContext {
+        let ctx = HandContext {
             standing: &standing,
             melds: &melds,
             flowers: &[],
-            seat: view.seat as u8,
-            prevailing: (view.wind - 0x41) as u8,
+            seat,
+            prevailing,
             self_draw: false,
             fourth_tile: false,
             last_wall_tile: false,
             kong: false,
         };
-        for win in ctx.waits()? {
+        let waits: Vec<Tile> = ctx
+            .waits()?
+            .into_iter()
+            .filter(|win| 4u8.saturating_sub(known[usize::from(win.wire())]) > 0)
+            .collect();
+        if !waits.is_empty() {
+            entries.push((discard, standing, waits));
+        }
+    }
+    Ok(WaitBatch {
+        melds,
+        seat,
+        prevailing,
+        public,
+        known,
+        entries,
+    })
+}
+
+/// 对候选听口做完整的八番起和算番验证。
+pub(super) fn score_candidates(batch: WaitBatch) -> Result<Vec<WaitHint>, RuleError> {
+    let mut out = Vec::new();
+    for (discard, standing, waits) in batch.entries {
+        let mut ctx = HandContext {
+            standing: &standing,
+            melds: &batch.melds,
+            flowers: &[],
+            seat: batch.seat,
+            prevailing: batch.prevailing,
+            self_draw: false,
+            fourth_tile: false,
+            last_wall_tile: false,
+            kong: false,
+        };
+        for win in waits {
             let i = usize::from(win.wire());
-            let remaining = 4u8.saturating_sub(known[i]);
+            let remaining = 4u8.saturating_sub(batch.known[i]);
             if remaining == 0 {
                 continue;
             }
             let tile = u32::from(win.wire());
             ctx.fourth_tile =
-                public[i] + u8::from(tile == discard) == 3 && !standing.contains(&win);
+                batch.public[i] + u8::from(tile == discard) == 3 && !standing.contains(&win);
             ctx.self_draw = false;
             let discard_win = ctx.score(win)?.can_win();
             ctx.self_draw = true;
@@ -150,6 +202,11 @@ pub(super) fn hints(view: &S2cGameSnapshot) -> Result<Vec<WaitHint>, RuleError> 
         }
     }
     Ok(out)
+}
+
+/// 只报告常规条件下达到起和门槛的摸、和方式；海底、杠上等由实际窗口裁定。
+pub(super) fn hints(view: &S2cGameSnapshot) -> Result<Vec<WaitHint>, RuleError> {
+    score_candidates(collect_candidates(view)?)
 }
 
 #[cfg(test)]
@@ -215,5 +272,28 @@ mod tests {
         v.hand.pop();
         assert!(hints(&v).is_err());
         assert!(hints(&S2cGameSnapshot::default()).is_err());
+    }
+    #[test]
+    fn two_stage_candidates_skip_non_tenpai_and_match_hints() {
+        let mut non_tenpai = ready();
+        non_tenpai.hand = vec![
+            0x11, 0x11, 0x13, 0x15, 0x17, 0x22, 0x24, 0x26, 0x31, 0x33, 0x35, 0x41, 0x42,
+        ];
+        assert!(collect_candidates(&non_tenpai).unwrap().is_empty());
+        let mut tenpai = ready();
+        assert!(!collect_candidates(&tenpai).unwrap().is_empty());
+        assert_eq!(
+            score_candidates(collect_candidates(&tenpai).unwrap()).unwrap(),
+            hints(&tenpai).unwrap()
+        );
+        tenpai.hand.push(0x41);
+        tenpai.legal_actions = vec![C2sAction {
+            r#type: ActDiscard as i32,
+            tile: 0x41,
+            ..Default::default()
+        }];
+        let batch = collect_candidates(&tenpai).unwrap();
+        assert!(!batch.is_empty());
+        assert_eq!(score_candidates(batch).unwrap(), hints(&tenpai).unwrap());
     }
 }

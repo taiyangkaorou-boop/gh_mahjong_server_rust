@@ -36,6 +36,9 @@ pub struct Config {
     pub gm_token: String,
     pub max_rooms: usize,
     pub max_connections: usize,
+    pub auto_pass_ms: u64,
+    pub db_max_connections: u32,
+    pub db_synchronous_commit: bool,
     pub policy: Policy,
 }
 impl Default for Config {
@@ -46,6 +49,9 @@ impl Default for Config {
             gm_token: String::new(),
             max_rooms: 2000,
             max_connections: 10000,
+            auto_pass_ms: 250,
+            db_max_connections: 32,
+            db_synchronous_commit: true,
             policy: Policy::default(),
         }
     }
@@ -99,6 +105,11 @@ impl Config {
             (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.max_connections),
             "invalid max_connections"
         );
+        anyhow::ensure!(self.auto_pass_ms <= 5_000, "invalid auto_pass_ms");
+        anyhow::ensure!(
+            (4..=512).contains(&self.db_max_connections),
+            "invalid db_max_connections"
+        );
         Ok(())
     }
 }
@@ -136,5 +147,36 @@ mod tests {
         cfg.max_rooms = 0;
         assert!(cfg.validate().is_err());
         assert!(toml::from_str::<Config>("max_room=20").is_err());
+    }
+    #[test]
+    fn performance_settings_use_safe_defaults_and_validate_ranges() {
+        let mut cfg: Config =
+            toml::from_str("database_url='postgres://localhost/mahjong'").unwrap();
+        assert_eq!(cfg.auto_pass_ms, 250);
+        assert_eq!(cfg.db_max_connections, 32);
+        assert!(cfg.db_synchronous_commit);
+        for ms in [0, 250, 5_000] {
+            cfg.auto_pass_ms = ms;
+            assert!(cfg.validate().is_ok());
+        }
+        cfg.auto_pass_ms = 5_001;
+        assert!(cfg.validate().is_err());
+        cfg.auto_pass_ms = 250;
+        for pool in [4, 32, 512] {
+            cfg.db_max_connections = pool;
+            assert!(cfg.validate().is_ok());
+        }
+        for pool in [0, 3, 513] {
+            cfg.db_max_connections = pool;
+            assert!(cfg.validate().is_err());
+        }
+        let custom: Config = toml::from_str(
+            "database_url='postgres://localhost/mahjong'\nauto_pass_ms=0\ndb_max_connections=64\ndb_synchronous_commit=false",
+        )
+        .unwrap();
+        assert!(custom.validate().is_ok());
+        assert_eq!(custom.auto_pass_ms, 0);
+        assert_eq!(custom.db_max_connections, 64);
+        assert!(!custom.db_synchronous_commit);
     }
 }

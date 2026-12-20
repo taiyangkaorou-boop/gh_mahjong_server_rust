@@ -54,6 +54,11 @@ impl Store {
                     FROM (SELECT match_id, max(step) AS final_step FROM active_moves GROUP BY match_id) m
                     WHERE r.match_id=m.match_id;
                 END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='active_rooms'::regclass
+                               AND attname='in_play' AND NOT attisdropped) THEN
+                    ALTER TABLE active_rooms ADD COLUMN in_play BOOLEAN NOT NULL DEFAULT TRUE;
+                    UPDATE active_rooms SET in_play = (header->'result' = '[]'::jsonb);
+                END IF;
              END $$"
         ).execute(&mut conn).await?;
         Ok(conn)
@@ -69,14 +74,18 @@ impl Store {
     }
 
     pub(crate) async fn journals(&self) -> Result<Vec<(Header, Vec<Move>)>, sqlx::Error> {
-        let rows: Vec<(String, String, Json<Header>, i32)> = sqlx::query_as(
-            "SELECT room_id,match_id,header,last_step FROM active_rooms ORDER BY room_id",
+        let rows: Vec<(String, String, Json<Header>, i32, bool)> = sqlx::query_as(
+            "SELECT room_id,match_id,header,last_step,in_play FROM active_rooms ORDER BY room_id",
         )
         .fetch_all(&self.pool)
         .await?;
         let mut result = Vec::with_capacity(rows.len());
-        for (room, id, Json(h), last_step) in rows {
-            if h.room != room || h.id != id || h.validate().is_err() {
+        for (room, id, Json(h), last_step, in_play) in rows {
+            if h.room != room
+                || h.id != id
+                || h.validate().is_err()
+                || in_play != h.result.is_empty()
+            {
                 return Err(conflict());
             }
             self.check_competition_progress(&h).await?;
@@ -182,7 +191,7 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        let added=sqlx::query("INSERT INTO active_rooms(room_id,match_id,header) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+        let added=sqlx::query("INSERT INTO active_rooms(room_id,match_id,header,in_play) VALUES($1,$2,$3,TRUE) ON CONFLICT DO NOTHING")
             .bind(&h.room).bind(&h.id).bind(Json(h)).execute(&mut *tx).await?.rows_affected();
         if added == 0 {
             let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM active_rooms WHERE room_id=$1 AND match_id=$2 AND header=$3)")
@@ -245,7 +254,119 @@ impl Store {
         tx.commit().await
     }
 
+    /// 批量追加连续动作。无投票更新时跳过重写 header JSONB，减少写放大。
+    pub(crate) async fn append_moves(
+        &self,
+        id: &str,
+        step: i32,
+        moves: &[Move],
+        ballot: &[u8],
+        update_header: bool,
+    ) -> Result<(), sqlx::Error> {
+        if step <= 0 || moves.is_empty() {
+            return Err(conflict());
+        }
+        let count = i32::try_from(moves.len()).map_err(|_| conflict())?;
+        let end_step = step.checked_add(count - 1).ok_or_else(conflict)?;
+        let steps: Vec<i32> = (step..=end_step).collect();
+        let actions: Vec<serde_json::Value> = moves
+            .iter()
+            .map(|m| serde_json::to_value(m).map_err(|_| conflict()))
+            .collect::<Result<_, _>>()?;
+        let touch_header = update_header || !ballot.is_empty();
+        let ballot_json = (!ballot.is_empty()).then_some(Json(ballot));
+        let sql = if touch_header {
+            "WITH current_room AS (
+                SELECT r.match_id,r.last_step FROM active_rooms r CROSS JOIN room_writer w
+                WHERE r.match_id=$1 AND w.generation=$4 AND r.in_play
+                FOR SHARE OF w FOR UPDATE OF r
+            ), incoming AS (
+                SELECT * FROM unnest($2::integer[],$3::jsonb[]) AS t(step,action)
+            ), appended AS (
+                INSERT INTO active_moves(match_id,step,action)
+                SELECT r.match_id,i.step,i.action FROM current_room r CROSS JOIN incoming i
+                WHERE r.last_step=$5-1
+                RETURNING match_id
+            ), progress AS (
+                UPDATE active_rooms r SET last_step=$6,
+                    header=CASE WHEN $8::jsonb IS NOT NULL THEN jsonb_set(r.header-'vote_elapsed','{ballot}',$8)
+                                WHEN r.header ? 'vote_elapsed' THEN r.header-'vote_elapsed'
+                                ELSE r.header END
+                FROM (SELECT DISTINCT match_id FROM appended) a
+                WHERE r.match_id=a.match_id RETURNING r.match_id
+            )
+            SELECT EXISTS(SELECT 1 FROM progress) OR EXISTS(
+                SELECT 1 FROM current_room r
+                WHERE r.last_step >= $6
+                  AND (SELECT count(*) FROM active_moves m JOIN incoming i USING(step)
+                       WHERE m.match_id=r.match_id AND m.action=i.action) = $7)"
+        } else {
+            "WITH current_room AS (
+                SELECT r.match_id,r.last_step FROM active_rooms r CROSS JOIN room_writer w
+                WHERE r.match_id=$1 AND w.generation=$4 AND r.in_play
+                FOR SHARE OF w FOR UPDATE OF r
+            ), incoming AS (
+                SELECT * FROM unnest($2::integer[],$3::jsonb[]) AS t(step,action)
+            ), appended AS (
+                INSERT INTO active_moves(match_id,step,action)
+                SELECT r.match_id,i.step,i.action FROM current_room r CROSS JOIN incoming i
+                WHERE r.last_step=$5-1
+                RETURNING match_id
+            ), progress AS (
+                UPDATE active_rooms r SET last_step=$6
+                FROM (SELECT DISTINCT match_id FROM appended) a
+                WHERE r.match_id=a.match_id RETURNING r.match_id
+            )
+            SELECT EXISTS(SELECT 1 FROM progress) OR EXISTS(
+                SELECT 1 FROM current_room r
+                WHERE r.last_step >= $6
+                  AND (SELECT count(*) FROM active_moves m JOIN incoming i USING(step)
+                       WHERE m.match_id=r.match_id AND m.action=i.action) = $7)"
+        };
+        let saved: bool = if self.synchronous_commit {
+            let mut query = sqlx::query_scalar(sql)
+                .bind(id)
+                .bind(&steps)
+                .bind(&actions)
+                .bind(self.room_generation)
+                .bind(step)
+                .bind(end_step)
+                .bind(i64::from(count));
+            if touch_header {
+                query = query.bind(ballot_json);
+            }
+            query.fetch_one(&self.pool).await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SET LOCAL synchronous_commit = off")
+                .execute(&mut *tx)
+                .await?;
+            let mut query = sqlx::query_scalar(sql)
+                .bind(id)
+                .bind(&steps)
+                .bind(&actions)
+                .bind(self.room_generation)
+                .bind(step)
+                .bind(end_step)
+                .bind(i64::from(count));
+            if touch_header {
+                query = query.bind(ballot_json);
+            }
+            let ok: bool = query.fetch_one(&mut *tx).await?;
+            if !ok {
+                return Err(conflict());
+            }
+            tx.commit().await?;
+            ok
+        };
+        if !saved {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
     /// 相同的步骤只允许重试相同内容。提交结果不明确时，重试不会覆盖另一动作。
+    #[cfg(test)]
     pub(crate) async fn append_move(
         &self,
         id: &str,
@@ -253,42 +374,8 @@ impl Store {
         m: &Move,
         ballot: &[u8],
     ) -> Result<(), sqlx::Error> {
-        if step <= 0 {
-            return Err(conflict());
-        }
-        // 同一语句内确认写入权、连续步骤和动作，重试只比对原内容，不补写遗失的旧步。
-        let saved: bool = sqlx::query_scalar(
-            "WITH current_room AS (
-                SELECT r.match_id,r.last_step FROM active_rooms r CROSS JOIN room_writer w
-                WHERE r.match_id=$1 AND w.generation=$4 AND r.header->'result'='[]'::jsonb
-                FOR SHARE OF w FOR UPDATE OF r
-            ), appended AS (
-                INSERT INTO active_moves(match_id,step,action)
-                SELECT match_id,$2,$3 FROM current_room WHERE last_step=$2-1
-                ON CONFLICT DO NOTHING RETURNING match_id
-            ), progress AS (
-                UPDATE active_rooms r SET last_step=$2,
-                    header=CASE WHEN $5::jsonb IS NOT NULL THEN jsonb_set(r.header-'vote_elapsed','{ballot}',$5)
-                                WHEN r.header ? 'vote_elapsed' THEN r.header-'vote_elapsed'
-                                ELSE r.header END
-                FROM appended a
-                WHERE r.match_id=a.match_id RETURNING r.match_id
-            )
-            SELECT EXISTS(SELECT 1 FROM progress) OR EXISTS(
-                SELECT 1 FROM current_room r JOIN active_moves m USING(match_id)
-                WHERE r.last_step >= $2 AND m.step=$2 AND m.action=$3)",
-        )
-        .bind(id)
-        .bind(step)
-        .bind(Json(m))
-        .bind(self.room_generation)
-        .bind((!ballot.is_empty()).then_some(Json(ballot)))
-        .fetch_one(&self.pool)
-        .await?;
-        if !saved {
-            return Err(conflict());
-        }
-        Ok(())
+        self.append_moves(id, step, std::slice::from_ref(m), ballot, true)
+            .await
     }
 
     /// 在同一归档事务中记录比赛进度及达到阈值的复核项。
@@ -377,6 +464,14 @@ impl Store {
         Ok(())
     }
 
+    /// 后台定时清理超过 24 小时的同桌记录，避免阻塞开局事务。
+    pub(crate) async fn prune_table_pairs(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM table_pairs WHERE played_at < now()-interval '24 hours'")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn track_pairs(
         &self,
         db: &mut PgConnection,
@@ -384,9 +479,6 @@ impl Store {
         ips: [Option<IpAddr>; 4],
     ) -> Result<(), sqlx::Error> {
         let id = h.competition.as_ref().map_or(&h.id, |v| &v.id);
-        sqlx::query("DELETE FROM table_pairs WHERE played_at < now()-interval '24 hours'")
-            .execute(&mut *db)
-            .await?;
         for (i, &a) in h.seats.iter().enumerate() {
             for (j, &b) in h.seats.iter().enumerate().skip(i + 1) {
                 if a <= 0 || b <= 0 {
@@ -506,6 +598,82 @@ mod tests {
             "the last acknowledged move disappeared silently"
         );
         assert!(gap.is_err(), "step 3 accepted without step 2");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable GBMJ_TEST_DATABASE_URL"]
+    async fn batched_moves_preserve_idempotency_fast_path_and_async_commit() -> anyhow::Result<()> {
+        let _exclusive = WRITER.lock().await;
+        let mut db = Store::open(&std::env::var("GBMJ_TEST_DATABASE_URL")?).await?;
+        let _lease = db.acquire_rooms().await?;
+        let h = Header {
+            version: 1,
+            room: format!("{:06}", rand::random::<u32>() % 1_000_000),
+            owner: 1,
+            seats: [1, -1, -2, -3],
+            names: Default::default(),
+            free_secs: 10,
+            reserve_secs: 20,
+            practice_test: true,
+            bot_level: 0,
+            mode: 0,
+            competition: None,
+            id: format!("{:032x}", rand::random::<u128>()),
+            wall: Game::shuffled_wall(&mut rand::rng())
+                .into_iter()
+                .map(Tile::wire)
+                .collect(),
+            result: vec![],
+            ballot: vec![],
+            vote_elapsed: Some(Duration::from_secs(2)),
+        };
+        db.start_hand(&h, None, [None; 4]).await?;
+        let m = |seat: usize, secs: u64| Move {
+            seat,
+            elapsed: Duration::from_secs(secs),
+            action: vec![8, 1, 16, seat as u8],
+        };
+        let batch = vec![m(1, 3), m(2, 3), m(3, 3)];
+        db.append_moves(&h.id, 1, &batch, &[], false).await?;
+        db.append_moves(&h.id, 1, &batch, &[], false).await?;
+        let has_vote_elapsed: bool = sqlx::query_scalar(
+            "SELECT header ? 'vote_elapsed' FROM active_rooms WHERE match_id=$1",
+        )
+        .bind(&h.id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(has_vote_elapsed);
+        assert!(
+            db.append_moves(&h.id, 5, &[m(0, 4)], &[], false)
+                .await
+                .is_err()
+        );
+        let async_db = db.clone().with_synchronous_commit(false);
+        async_db
+            .append_moves(&h.id, 4, &[m(0, 4)], &[], true)
+            .await?;
+        let cleared: bool = sqlx::query_scalar(
+            "SELECT NOT (header ? 'vote_elapsed') FROM active_rooms WHERE match_id=$1",
+        )
+        .bind(&h.id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(cleared);
+        sqlx::query("UPDATE active_rooms SET in_play=FALSE WHERE match_id=$1")
+            .bind(&h.id)
+            .execute(&db.pool)
+            .await?;
+        assert!(
+            db.append_moves(&h.id, 5, &[m(1, 5)], &[], false)
+                .await
+                .is_err()
+        );
+        sqlx::query("DELETE FROM active_rooms WHERE match_id=$1")
+            .bind(&h.id)
+            .execute(&db.pool)
+            .await?;
+        db.prune_table_pairs().await?;
         Ok(())
     }
 

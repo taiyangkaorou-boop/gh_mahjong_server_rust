@@ -359,4 +359,170 @@ mod tests {
         // SAFETY: raw 与 out 初始化且不重叠，非法数量应在 C++ 读取数组前被拒绝。
         assert_eq!(unsafe { gbmj_score_hand(&raw, &mut out) }, -1);
     }
+
+    #[test]
+    fn pruned_waits_and_score_match_exhaustive_engine_on_all_shapes() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        let check_hand = |standing: &[Tile], melds: &[Meld]| {
+            let ctx = context(standing, melds);
+            let waits = ctx.waits().unwrap();
+            let mut brute = Vec::new();
+            for id in 1..=34u8 {
+                let candidate = tile(id);
+                let copies = standing.iter().filter(|&&t| t == candidate).count()
+                    + melds
+                        .iter()
+                        .flat_map(|m| m.tiles().unwrap())
+                        .filter(|&t| t == candidate)
+                        .count();
+                if copies >= 4 {
+                    continue;
+                }
+                if ctx.score(candidate).unwrap().total > 0 {
+                    brute.push(candidate);
+                }
+            }
+            assert_eq!(waits, brute, "standing={standing:?} melds={melds:?}");
+        };
+        let cases: Vec<(Vec<u8>, Vec<Meld>)> = vec![
+            // Thirteen Orphans: 12-unique single wait and 13-unique 13-way wait
+            (
+                vec![1, 9, 10, 18, 19, 27, 28, 29, 30, 31, 32, 33, 33],
+                vec![],
+            ),
+            (
+                vec![1, 9, 10, 18, 19, 27, 28, 29, 30, 31, 32, 33, 34],
+                vec![],
+            ),
+            // Seven Pairs & Shifting Seven Pairs
+            (vec![1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7], vec![]),
+            (vec![1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6], vec![]),
+            // Lesser & Greater Honors and Knitted Tiles
+            (
+                vec![1, 4, 7, 11, 14, 17, 21, 24, 28, 29, 30, 31, 32],
+                vec![],
+            ),
+            (
+                vec![1, 4, 7, 11, 14, 21, 24, 27, 28, 29, 30, 31, 32],
+                vec![],
+            ),
+            // Knitted Straight (0 melds & 1 meld, complete 9 & 8-of-9)
+            (vec![1, 4, 7, 11, 14, 17, 21, 24, 27, 2, 3, 4, 28], vec![]),
+            (vec![1, 4, 7, 11, 14, 17, 21, 24, 2, 3, 4, 28, 28], vec![]),
+            (
+                vec![1, 4, 7, 11, 14, 17, 21, 24, 27, 28],
+                vec![Meld {
+                    kind: ActionType::ActPeng,
+                    tile: tile(2),
+                    offer: 1,
+                }],
+            ),
+            // Nine Gates (9-way wait)
+            (vec![1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9], vec![]),
+            // Exhausted 4-of-a-kind tile inside hand and inside meld
+            (vec![1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6], vec![]),
+            (
+                vec![5],
+                vec![
+                    Meld {
+                        kind: ActionType::ActGangAn,
+                        tile: tile(1),
+                        offer: 0,
+                    },
+                    Meld {
+                        kind: ActionType::ActPeng,
+                        tile: tile(2),
+                        offer: 1,
+                    },
+                    Meld {
+                        kind: ActionType::ActPeng,
+                        tile: tile(3),
+                        offer: 2,
+                    },
+                    Meld {
+                        kind: ActionType::ActPeng,
+                        tile: tile(4),
+                        offer: 3,
+                    },
+                ],
+            ),
+        ];
+        for (standing, melds) in cases {
+            let standing: Vec<_> = standing.into_iter().map(tile).collect();
+            check_hand(&standing, &melds);
+        }
+        // Invalid trailing flags must still be rejected even on non-winning hands.
+        let non_winning = [1, 3, 5, 7, 9, 10, 12, 14, 16, 18, 28, 29, 30].map(tile);
+        assert!(matches!(
+            HandContext {
+                fourth_tile: true,
+                ..context(&non_winning, &[])
+            }
+            .score(tile(1)),
+            Err(RuleError::InvalidHand)
+        ));
+        assert!(matches!(
+            HandContext {
+                kong: true,
+                self_draw: true,
+                ..context(&non_winning, &[])
+            }
+            .score(tile(2)),
+            Err(RuleError::InvalidHand)
+        ));
+        assert!(matches!(
+            HandContext {
+                kong: true,
+                last_wall_tile: true,
+                ..context(&non_winning, &[])
+            }
+            .score(tile(2)),
+            Err(RuleError::InvalidHand)
+        ));
+        // Seeded random hands across 0..=4 melds.
+        let mut rng = StdRng::seed_from_u64(0x5EED_CAFE);
+        for _ in 0..300 {
+            let meld_count = rng.random_range(0..=4usize);
+            let mut deck = [4u8; 34];
+            let mut melds = Vec::new();
+            for _ in 0..meld_count {
+                let kind = rng.random_range(0..3);
+                if kind == 0 {
+                    let suit = rng.random_range(0..3usize);
+                    let mid = rng.random_range(1..=7usize);
+                    let idx = suit * 9 + mid;
+                    if deck[idx - 1] > 0 && deck[idx] > 0 && deck[idx + 1] > 0 {
+                        deck[idx - 1] -= 1;
+                        deck[idx] -= 1;
+                        deck[idx + 1] -= 1;
+                        melds.push(Meld {
+                            kind: ActionType::ActChi,
+                            tile: tile((idx + 1) as u8),
+                            offer: 1,
+                        });
+                    }
+                } else {
+                    let idx = rng.random_range(0..34usize);
+                    if deck[idx] >= 3 {
+                        deck[idx] -= 3;
+                        melds.push(Meld {
+                            kind: ActionType::ActPeng,
+                            tile: tile((idx + 1) as u8),
+                            offer: 1,
+                        });
+                    }
+                }
+            }
+            let need = 13 - melds.len() * 3;
+            let mut standing = Vec::with_capacity(need);
+            while standing.len() < need {
+                let idx = rng.random_range(0..34usize);
+                if deck[idx] > 0 {
+                    deck[idx] -= 1;
+                    standing.push(tile((idx + 1) as u8));
+                }
+            }
+            check_hand(&standing, &melds);
+        }
+    }
 }

@@ -199,12 +199,14 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         if let Some(h) = between {
-            sqlx::query("INSERT INTO active_rooms(room_id,match_id,header) VALUES($1,$2,$3)")
-                .bind(&m.room)
-                .bind(&m.id)
-                .bind(Json(h))
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "INSERT INTO active_rooms(room_id,match_id,header,in_play) VALUES($1,$2,$3,FALSE)",
+            )
+            .bind(&m.room)
+            .bind(&m.id)
+            .bind(Json(h))
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await
     }

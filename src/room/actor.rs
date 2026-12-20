@@ -14,7 +14,7 @@ use crate::{
 };
 use prost::Message;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     time::{Duration, Instant},
 };
@@ -177,6 +177,7 @@ impl RoomHandle {
         reserve: Duration,
         sixteen: bool,
         backend: Backend,
+        auto_pass: Option<Duration>,
     ) -> Self {
         Self::launch(Room {
             id,
@@ -198,10 +199,17 @@ impl RoomHandle {
             paused: None,
             ballot: None,
             audience: Audience::default(),
+            auto_pass,
+            auto_passed: HashSet::new(),
             backend,
         })
     }
-    pub fn restore(backend: Backend, h: Header, moves: &[Move]) -> Result<RestoredRoom, GameError> {
+    pub fn restore(
+        backend: Backend,
+        h: Header,
+        moves: &[Move],
+        auto_pass: Option<Duration>,
+    ) -> Result<RestoredRoom, GameError> {
         let now = Instant::now();
         let result = h.intermission()?;
         let ballot = Ballot::restore(&h.room, h.seats, &h.ballot, now)?;
@@ -233,6 +241,8 @@ impl RoomHandle {
             paused: None,
             ballot,
             audience: Audience::default(),
+            auto_pass,
+            auto_passed: HashSet::new(),
             backend,
         }))
     }
@@ -320,6 +330,8 @@ struct Room {
     paused: Option<Instant>,
     ballot: Option<Ballot>,
     audience: Audience,
+    auto_pass: Option<Duration>,
+    auto_passed: HashSet<(i64, u32)>,
     backend: Backend,
 }
 
@@ -341,6 +353,7 @@ impl Room {
         [
             self.between.as_ref().map(|(end, _)| *end),
             self.game.as_ref().and_then(|r| r.wakeup(auto, now)),
+            self.game.as_ref().and_then(|r| r.auto_pass_at),
             self.ballot.as_ref().map(|v| v.deadline),
             self.audience.next_due(),
         ]
@@ -349,8 +362,11 @@ impl Room {
         .min()
     }
     async fn run(&mut self, mut rx: mpsc::Receiver<Request>) {
+        let mut pending = VecDeque::new();
         loop {
-            let request = if let Some(deadline) = self.wakeup(Instant::now()) {
+            let request = if let Some(req) = pending.pop_front() {
+                Some(req)
+            } else if let Some(deadline) = self.wakeup(Instant::now()) {
                 tokio::select! {
                     biased;
                     _=tokio::time::sleep_until(deadline.into())=>{
@@ -372,6 +388,22 @@ impl Room {
             match request {
                 Some(Request::Admin { fill, reply }) => {
                     let _ = reply.send(self.admin(fill));
+                }
+                Some(Request::Player {
+                    peer,
+                    cmd: Command::Action(act),
+                    reply,
+                }) if self.paused.is_none()
+                    && self
+                        .game
+                        .as_ref()
+                        .is_some_and(|r| r.game.responding() && r.game.turn() == act.turn_id) =>
+                {
+                    self.handle_response_actions(peer, act, reply, &mut rx, &mut pending)
+                        .await;
+                    if self.abandoned() {
+                        break;
+                    }
                 }
                 Some(Request::Player { peer, cmd, reply }) => {
                     let result = self.handle(peer, cmd).await;
@@ -396,6 +428,7 @@ impl Room {
         self.paused = None;
         if let Some(r) = &mut self.game {
             r.resume(now);
+            r.arm_auto_pass(self.auto_pass, now);
         }
         if let Some((end, _)) = &mut self.between {
             *end = now + Duration::from_secs(BREAK_SECS);
@@ -417,25 +450,104 @@ impl Room {
             return self.start(MatchMode::Friend, None).await;
         }
         let r = self.game.as_ref().ok_or(Code::BadState)?;
+        let prev_turn = r.game.turn();
+        let elapsed = r.elapsed(now);
         let time = r.time(now);
-        let (seat, action) =
-            if let Some(s) = (0..4).find(|&i| self.seats[i] < 0 && r.game.awaiting(i)) {
-                let view = r.game.snapshot(s, time).map_err(|_| Code::BadState)?;
-                let a = super::bot::choose(&view, self.bot_level)
+        let auto_pass_due = r.auto_pass_at.is_some_and(|due| due <= now);
+        let mut next = r.game.clone();
+        let mut moves = Vec::new();
+        let mut frames = Vec::new();
+        let mut newly_auto_passed = Vec::new();
+        let mut auto_pass_checked = false;
+        let offline = self.seats.map(|uid| self.offline.contains(&uid));
+        while next.turn() == prev_turn && next.settlement.is_none() {
+            let (seat, action) =
+                if let Some(s) = (0..4).find(|&i| self.seats[i] < 0 && next.awaiting(i)) {
+                    let view = next.snapshot(s, time).map_err(|_| Code::BadState)?;
+                    let level = self.bot_level;
+                    let a = if level >= 2 {
+                        tokio::task::spawn_blocking(move || super::bot::choose(&view, level))
+                            .await
+                            .map_err(|_| Code::BadState)?
+                            .map_err(|_| Code::BadState)?
+                            .ok_or(Code::BadState)?
+                    } else {
+                        super::bot::choose(&view, level)
+                            .map_err(|_| Code::BadState)?
+                            .ok_or(Code::BadState)?
+                    };
+                    (s, a)
+                } else if let Some(pair) = next
+                    .automatic_action(offline, time)
                     .map_err(|_| Code::BadState)?
-                    .ok_or(Code::BadState)?;
-                (s, a)
-            } else {
-                let Some(a) = r
-                    .game
-                    .automatic_action(self.seats.map(|uid| self.offline.contains(&uid)), time)
-                    .map_err(|_| Code::BadState)?
-                else {
-                    return Ok(());
+                {
+                    pair
+                } else if auto_pass_due && !auto_pass_checked {
+                    auto_pass_checked = true;
+                    let seats = next.unplayable_responders().map_err(|err| {
+                        self.record_game_error(&err, 0);
+                        Code::BadState
+                    })?;
+                    for seat in seats {
+                        let pass = C2sAction {
+                            turn_id: prev_turn,
+                            r#type: ActionType::ActPass.into(),
+                            ..Default::default()
+                        };
+                        let applied = next.apply_mut(seat, pass, time).map_err(|err| {
+                            self.record_game_error(&err, seat);
+                            Code::BadState
+                        })?;
+                        moves.push(Move {
+                            seat,
+                            elapsed,
+                            action: pass.encode_to_vec(),
+                        });
+                        if self.seats[seat] > 0 {
+                            newly_auto_passed.push((self.seats[seat], prev_turn));
+                        }
+                        frames.extend(applied);
+                        if next.turn() != prev_turn || next.settlement.is_some() {
+                            break;
+                        }
+                    }
+                    break;
+                } else {
+                    break;
                 };
-                a
-            };
-        self.play(seat, action, now).await
+            let applied = next.apply_mut(seat, action, time).map_err(|err| {
+                self.record_game_error(&err, seat);
+                match err {
+                    GameError::NotYourTurn => Code::PermDenied,
+                    _ => Code::BadState,
+                }
+            })?;
+            moves.push(Move {
+                seat,
+                elapsed,
+                action: action.encode_to_vec(),
+            });
+            frames.extend(applied);
+        }
+        if moves.is_empty() {
+            if auto_pass_checked
+                && let Some(r) = self.game.as_mut()
+                && r.game.turn() == prev_turn
+            {
+                r.auto_pass_at = None;
+            }
+            return Ok(());
+        }
+        self.commit_moves(next, moves, frames, elapsed, now, prev_turn)
+            .await?;
+        self.auto_passed.extend(newly_auto_passed);
+        if auto_pass_checked
+            && let Some(r) = self.game.as_mut()
+            && r.game.turn() == prev_turn
+        {
+            r.auto_pass_at = None;
+        }
+        Ok(())
     }
     fn abandoned(&self) -> bool {
         !self.locked() && self.members.keys().all(|u| self.offline.contains(u))
@@ -682,6 +794,7 @@ impl Room {
         self.mode = mode;
         self.competition = h.competition;
         self.between = None;
+        self.auto_passed.clear();
         self.pause_vote_since(since);
         round.resume(Instant::now());
         tracing::info!(room_id=%self.id,match_id=%round.id,players=?seats,ranked=self.ranked(),"game started");
@@ -716,24 +829,165 @@ impl Room {
                 .publish(frame, &self.members, None, Instant::now());
         }
     }
+    fn record_game_error(&self, err: &GameError, seat: usize) {
+        if let GameError::Rules(e) = err
+            && let Some(r) = self.game.as_ref()
+        {
+            if let Some(db) = self.backend.store() {
+                db.incidents
+                    .push(IncidentKind::Rule, Some(&self.id), Some(&r.id));
+            }
+            error!(room_id=%self.id,match_id=%r.id,user_id=self.seats[seat],turn_id=r.game.turn(),error=%e,"rule evaluation failed");
+        }
+    }
     async fn play(&mut self, seat: usize, action: C2sAction, now: Instant) -> Result<(), Code> {
         if self.paused.is_some() {
             return Err(Code::BadState);
         }
         let r = self.game.as_ref().ok_or(Code::BadState)?;
+        let prev_turn = r.game.turn();
         let elapsed = r.elapsed(now);
         let mut next = r.game.clone();
-        let mut frames=next.apply(seat,action,r.time(now)).map_err(|err|match err{
-            GameError::NotYourTurn=>Code::PermDenied,
-            GameError::Rules(ref e)=>{
-                if let Some(db)=self.backend.store(){
-                    db.incidents.push(IncidentKind::Rule,Some(&self.id),Some(&r.id));
-                }
-                error!(room_id=%self.id,match_id=%r.id,user_id=self.seats[seat],turn_id=r.game.turn(),error=%e,"rule evaluation failed");
-                Code::BadState
-            },
-            _=>Code::BadState
+        let frames = next.apply_mut(seat, action, r.time(now)).map_err(|err| {
+            self.record_game_error(&err, seat);
+            match err {
+                GameError::NotYourTurn => Code::PermDenied,
+                _ => Code::BadState,
+            }
         })?;
+        let entry = Move {
+            seat,
+            elapsed,
+            action: action.encode_to_vec(),
+        };
+        self.commit_moves(next, vec![entry], frames, elapsed, now, prev_turn)
+            .await
+    }
+    async fn handle_response_actions(
+        &mut self,
+        peer: Peer,
+        act: C2sAction,
+        reply: oneshot::Sender<Result<Update, Code>>,
+        rx: &mut mpsc::Receiver<Request>,
+        pending: &mut VecDeque<Request>,
+    ) {
+        let Some(r) = self.game.as_ref() else {
+            let _ = reply.send(Err(Code::BadState));
+            return;
+        };
+        let prev_turn = r.game.turn();
+        let mut batch = vec![(peer, act, reply)];
+        while batch.len() < 3 {
+            match rx.try_recv() {
+                Ok(Request::Player {
+                    peer,
+                    cmd: Command::Action(next_act),
+                    reply,
+                }) if next_act.turn_id == prev_turn => {
+                    batch.push((peer, next_act, reply));
+                }
+                Ok(other) => {
+                    pending.push_back(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let now = Instant::now();
+        let elapsed = r.elapsed(now);
+        let time = r.time(now);
+        let mut next = r.game.clone();
+        let mut moves = Vec::new();
+        let mut frames = Vec::new();
+        let mut replies = Vec::new();
+        let mut iter = batch.into_iter();
+        while let Some((peer, action, reply)) = iter.next() {
+            let uid = peer.uid();
+            if !self.members.get(&uid).is_some_and(|m| m.same(&peer)) {
+                let _ = reply.send(Err(Code::PermDenied));
+                continue;
+            }
+            let seat = match self.seat(uid) {
+                Ok(seat) => seat,
+                Err(code) => {
+                    let _ = reply.send(Err(code));
+                    continue;
+                }
+            };
+            if action.r#type == ActionType::ActPass as i32
+                && self.auto_passed.remove(&(uid, action.turn_id))
+            {
+                let _ = reply.send(Ok(Update::none()));
+                continue;
+            }
+            let mut trial = next.clone();
+            match trial.apply_mut(seat, action, time) {
+                Ok(applied) => {
+                    if trial.settlement.is_some() && !moves.is_empty() {
+                        pending.push_front(Request::Player {
+                            peer,
+                            cmd: Command::Action(action),
+                            reply,
+                        });
+                        for (p, a, rpl) in iter.rev() {
+                            pending.push_front(Request::Player {
+                                peer: p,
+                                cmd: Command::Action(a),
+                                reply: rpl,
+                            });
+                        }
+                        break;
+                    }
+                    let done = trial.turn() != prev_turn || trial.settlement.is_some();
+                    next = trial;
+                    moves.push(Move {
+                        seat,
+                        elapsed,
+                        action: action.encode_to_vec(),
+                    });
+                    frames.extend(applied);
+                    replies.push(reply);
+                    if done {
+                        for (p, a, rpl) in iter.rev() {
+                            pending.push_front(Request::Player {
+                                peer: p,
+                                cmd: Command::Action(a),
+                                reply: rpl,
+                            });
+                        }
+                        break;
+                    }
+                }
+                Err(err) => {
+                    self.record_game_error(&err, seat);
+                    let code = match err {
+                        GameError::NotYourTurn => Code::PermDenied,
+                        _ => Code::BadState,
+                    };
+                    let _ = reply.send(Err(code));
+                }
+            }
+        }
+        if moves.is_empty() {
+            return;
+        }
+        let outcome = self
+            .commit_moves(next, moves, frames, elapsed, now, prev_turn)
+            .await;
+        for reply in replies {
+            let _ = reply.send(outcome.map(|()| Update::none()));
+        }
+    }
+    async fn commit_moves(
+        &mut self,
+        mut next: Game,
+        moves: Vec<Move>,
+        mut frames: Vec<SeatFrame>,
+        elapsed: Duration,
+        now: Instant,
+        prev_turn: u32,
+    ) -> Result<(), Code> {
+        let r = self.game.as_ref().ok_or(Code::BadState)?;
         if let Some(result) = next.settlement.as_mut() {
             let scores: [i32; 4] = result
                 .scores
@@ -778,6 +1032,7 @@ impl Room {
             }
             tracing::info!(room_id=%self.id,match_id=%r.id,hu_kind=result.hu_kind,fan=result.fan,?scores,"game settled");
             self.game = None;
+            self.auto_passed.clear();
             self.competition = competition;
             if between.is_some() {
                 self.pause_vote_since(now);
@@ -793,23 +1048,23 @@ impl Room {
             self.broadcast();
         } else {
             if let Some(db) = self.backend.store() {
-                let entry = Move {
-                    seat,
-                    elapsed,
-                    action: action.encode_to_vec(),
-                };
                 let ballot = self.encode_vote(now);
+                let update_header = r.dirty_vote_clock;
                 durable(db, &self.id, &r.id, || {
-                    db.append_move(&r.id, r.step + 1, &entry, &ballot)
+                    db.append_moves(&r.id, r.step + 1, &moves, &ballot, update_header)
                 })
                 .await?;
             }
             self.pause_vote_since(now);
+            let committed = Instant::now();
+            let auto_pass = self.auto_pass;
             let r = self.game.as_mut().ok_or(Code::BadState)?;
             r.game = next;
-            r.step += 1;
+            r.step += moves.len() as i32;
+            r.dirty_vote_clock = false;
+            r.sync_auto_pass(auto_pass, prev_turn, committed);
             r.record(&frames, elapsed);
-            r.checkpoint(elapsed, Instant::now());
+            r.checkpoint(elapsed, committed);
             self.send_frames(frames, None);
         }
         Ok(())
@@ -827,7 +1082,7 @@ impl Room {
             ));
         }
     }
-    fn snapshot(&self, peer: &Peer, seq: u32, waits: bool) -> Result<(), Code> {
+    async fn snapshot(&mut self, peer: &Peer, seq: u32, waits: bool) -> Result<(), Code> {
         let seat = self.seat(peer.uid())?;
         let r = self.game.as_ref().ok_or(Code::BadState)?;
         let mut snap = r
@@ -841,7 +1096,24 @@ impl Room {
             snap.awaiting_action = false;
             snap.legal_actions.clear();
         } else if waits {
-            snap.waits = super::waits::hints(&snap).map_err(|_| Code::BadState)?;
+            let turn = snap.turn_id;
+            if let Some(cached) = r.cached_waits(seat) {
+                snap.waits = cached.to_vec();
+            } else {
+                let batch = super::waits::collect_candidates(&snap).map_err(|_| Code::BadState)?;
+                let hints = if batch.is_empty() {
+                    Vec::new()
+                } else {
+                    tokio::task::spawn_blocking(move || super::waits::score_candidates(batch))
+                        .await
+                        .map_err(|_| Code::BadState)?
+                        .map_err(|_| Code::BadState)?
+                };
+                if let Some(r) = self.game.as_mut() {
+                    r.cache_waits(seat, turn, hints.clone());
+                }
+                snap.waits = hints;
+            }
         }
         peer.send(Envelope::with_body(
             seq,
@@ -1034,10 +1306,18 @@ impl Room {
                     &self.state(self.id.clone()),
                 ));
             }
-            Command::Snapshot(seq, waits) => self.snapshot(&peer, seq, waits)?,
+            Command::Snapshot(seq, waits) => self.snapshot(&peer, seq, waits).await?,
             Command::Watch { mode, seq, .. } => self.watch(peer, mode, seq)?,
             Command::Dissolve(request) => return self.vote(uid, request, Instant::now()).await,
-            Command::Action(act) => self.play(self.seat(uid)?, act, Instant::now()).await?,
+            Command::Action(act) => {
+                let seat = self.seat(uid)?;
+                if act.r#type == ActionType::ActPass as i32
+                    && self.auto_passed.remove(&(uid, act.turn_id))
+                {
+                    return Ok(update);
+                }
+                self.play(seat, act, Instant::now()).await?;
+            }
             Command::Chat { room_only, text } => {
                 if self.restrict_live(uid) || self.ranked() && self.game.is_some() {
                     return Err(Code::PermDenied);
@@ -1120,6 +1400,7 @@ mod tests {
             Duration::from_secs(20),
             true,
             Backend::Memory,
+            Some(Duration::from_millis(250)),
         );
         assert!(matches!(
             room.request(b.clone(), Command::Join(b.clone(), false))
@@ -1157,6 +1438,7 @@ mod tests {
             Duration::from_secs(20),
             false,
             Backend::Memory,
+            Some(Duration::from_millis(250)),
         );
         room.request(owner.clone(), Command::Practice(0))
             .await
@@ -1192,6 +1474,7 @@ mod tests {
             Duration::from_secs(20),
             false,
             Backend::Memory,
+            Some(Duration::from_millis(250)),
         );
         old.close();
         room.request(old.clone(), Command::Sit(0)).await.unwrap();
@@ -1225,6 +1508,7 @@ mod tests {
             Duration::from_secs(20),
             false,
             Backend::Memory,
+            Some(Duration::from_millis(250)),
         );
         room.request(a.clone(), Command::Sit(0)).await.unwrap();
         room.request(b.clone(), Command::Join(b.clone(), true))
@@ -1246,5 +1530,189 @@ mod tests {
         let u = room.request(a, Command::Leave).await.unwrap();
         assert!(u.closed);
         assert_eq!(u.removed.len(), 2);
+    }
+
+    fn memory_room_with_deal(
+        auto_pass: Option<Duration>,
+    ) -> (Room, [Peer; 4], [mpsc::Receiver<Envelope>; 4]) {
+        use rand::{SeedableRng, rngs::StdRng};
+        let p0 = Peer::new(1, "p1".into());
+        let p1 = Peer::new(2, "p2".into());
+        let p2 = Peer::new(3, "p3".into());
+        let p3 = Peer::new(4, "p4".into());
+        let peers = [p0.0, p1.0, p2.0, p3.0];
+        let rxs = [p0.1, p1.1, p2.1, p3.1];
+        let wall = Game::shuffled_wall(&mut StdRng::seed_from_u64(390));
+        let header = Header {
+            version: 1,
+            room: "123456".into(),
+            owner: 1,
+            seats: [1, 2, 3, 4],
+            names: ["p1", "p2", "p3", "p4"].map(str::to_owned),
+            free_secs: 10,
+            reserve_secs: 20,
+            practice_test: false,
+            bot_level: 0,
+            mode: MatchMode::Casual.into(),
+            competition: None,
+            id: "a".repeat(32),
+            wall: wall.into_iter().map(Tile::wire).collect(),
+            result: vec![],
+            ballot: vec![],
+            vote_elapsed: None,
+        };
+        let now = Instant::now();
+        let (round, _) = Round::open(&header, now).unwrap();
+        let members = peers.iter().map(|p| (p.uid(), p.clone())).collect();
+        let room = Room {
+            id: "123456".into(),
+            owner: 1,
+            members,
+            names: HashMap::new(),
+            offline: HashSet::new(),
+            seats: [1, 2, 3, 4],
+            ready: [true; 4],
+            game: Some(round),
+            practice_test: false,
+            bot_level: 0,
+            mode: MatchMode::Casual,
+            free: Duration::from_secs(10),
+            reserve: Duration::from_secs(20),
+            sixteen: false,
+            competition: None,
+            between: None,
+            paused: None,
+            ballot: None,
+            audience: Audience::default(),
+            auto_pass,
+            auto_passed: HashSet::new(),
+            backend: Backend::Memory,
+        };
+        (room, peers, rxs)
+    }
+
+    #[tokio::test]
+    async fn auto_pass_batches_unplayable_seats_and_accepts_one_late_legacy_pass() {
+        let (mut room, peers, _) = memory_room_with_deal(Some(Duration::from_millis(250)));
+        let discard = room
+            .game
+            .as_ref()
+            .unwrap()
+            .game
+            .legal_actions(0)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.r#type == ActionType::ActDiscard as i32)
+            .unwrap();
+        room.play(0, discard, Instant::now()).await.unwrap();
+        let round = room.game.as_ref().unwrap();
+        let turn = round.game.turn();
+        assert!(round.auto_pass_at.is_some());
+        let expected_unplayable = round.game.unplayable_responders().unwrap();
+        assert!(!expected_unplayable.is_empty());
+        let due = round.auto_pass_at.unwrap();
+        room.advance_timer(due).await.unwrap();
+        let round = room.game.as_ref().unwrap();
+        if round.game.turn() == turn {
+            assert!(round.auto_pass_at.is_none());
+        }
+        assert!(!room.auto_passed.is_empty());
+        let &(uid, passed_turn) = room.auto_passed.iter().next().unwrap();
+        assert_eq!(passed_turn, turn);
+        let seat = room.seat(uid).unwrap();
+        let pass = C2sAction {
+            turn_id: turn,
+            r#type: ActionType::ActPass.into(),
+            ..Default::default()
+        };
+        // First late pass is silently accepted, second is rejected.
+        room.handle(peers[seat].clone(), Command::Action(pass))
+            .await
+            .unwrap();
+        assert!(
+            room.handle(peers[seat].clone(), Command::Action(pass))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn coalesced_response_passes_commit_together_and_preserve_errors_and_settlement() {
+        let (mut room, peers, _) = memory_room_with_deal(None);
+        let discard = room
+            .game
+            .as_ref()
+            .unwrap()
+            .game
+            .legal_actions(0)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.r#type == ActionType::ActDiscard as i32)
+            .unwrap();
+        room.play(0, discard, Instant::now()).await.unwrap();
+        let turn = room.game.as_ref().unwrap().game.turn();
+        let step_before = room.game.as_ref().unwrap().step;
+        let pass = C2sAction {
+            turn_id: turn,
+            r#type: ActionType::ActPass.into(),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let (r1, rx1) = oneshot::channel();
+        let (r2, rx2) = oneshot::channel();
+        let (r3, rx3) = oneshot::channel();
+        // Queue seat 2 and seat 3 passes while handling seat 1 pass; all 3 resolve in one batch.
+        tx.send(Request::Player {
+            peer: peers[2].clone(),
+            cmd: Command::Action(pass),
+            reply: r2,
+        })
+        .await
+        .unwrap();
+        tx.send(Request::Player {
+            peer: peers[3].clone(),
+            cmd: Command::Action(pass),
+            reply: r3,
+        })
+        .await
+        .unwrap();
+        let mut pending = VecDeque::new();
+        room.handle_response_actions(peers[1].clone(), pass, r1, &mut rx, &mut pending)
+            .await;
+        assert!(rx1.await.unwrap().is_ok());
+        assert!(rx2.await.unwrap().is_ok());
+        assert!(rx3.await.unwrap().is_ok());
+        assert!(pending.is_empty());
+        let round = room.game.as_ref().unwrap();
+        assert_eq!(round.step, step_before + 3);
+        assert_eq!(round.game.turn(), turn + 1);
+    }
+
+    #[tokio::test]
+    async fn snapshot_waits_cache_reuses_same_turn_and_invalidates_on_turn_change() {
+        let (mut room, peers, mut rxs) = memory_room_with_deal(None);
+        room.snapshot(&peers[0], 1, true).await.unwrap();
+        let turn = room.game.as_ref().unwrap().game.turn();
+        assert!(room.game.as_ref().unwrap().cached_waits(0).is_some());
+        let first = rxs[0]
+            .try_recv()
+            .unwrap()
+            .decode_body::<S2cGameSnapshot>()
+            .unwrap();
+        room.snapshot(&peers[0], 2, true).await.unwrap();
+        let second = rxs[0]
+            .try_recv()
+            .unwrap()
+            .decode_body::<S2cGameSnapshot>()
+            .unwrap();
+        assert_eq!(first.waits, second.waits);
+        let discard = first
+            .legal_actions
+            .into_iter()
+            .find(|a| a.r#type == ActionType::ActDiscard as i32)
+            .unwrap();
+        room.play(0, discard, Instant::now()).await.unwrap();
+        assert_ne!(room.game.as_ref().unwrap().game.turn(), turn);
+        assert!(room.game.as_ref().unwrap().cached_waits(0).is_none());
     }
 }

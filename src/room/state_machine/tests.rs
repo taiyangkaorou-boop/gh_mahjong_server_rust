@@ -303,3 +303,52 @@ fn another_seats_opening_flower_preserves_bankers_draw_and_hosted_discard() {
         assert_eq!(game.players[0].discards, [expected]);
     }
 }
+
+#[test]
+fn unplayable_responders_preserve_claims_and_rob_kong_hu() {
+    let (mut game, _, now) = deal();
+    game.players[1].hand = [1, 3, 5, 7, 9, 10, 12, 14, 16, 18, 28, 29, 30]
+        .map(tile)
+        .to_vec();
+    game.players[2].hand = [1, 1, 5, 7, 9, 10, 12, 14, 16, 18, 28, 29, 30]
+        .map(tile)
+        .to_vec();
+    game.players[3].hand = [2, 3, 5, 7, 9, 10, 12, 14, 16, 18, 28, 29, 30]
+        .map(tile)
+        .to_vec();
+    game.window(Phase::Response, 0, Some(tile(1)), now);
+    // seat 1 cannot chi 1 with 1,3; seat 2 can peng; seat 3 can neither peng nor chi (not next seat).
+    assert!(game.has_playable_claim(2).unwrap());
+    assert!(!game.has_playable_claim(1).unwrap());
+    assert!(!game.has_playable_claim(3).unwrap());
+    assert_eq!(game.unplayable_responders().unwrap(), vec![1, 3]);
+    // Empty wall disables melds, leaving only valid hu.
+    game.wall.clear();
+    assert_eq!(game.unplayable_responders().unwrap(), vec![1, 2, 3]);
+    // RobKong cannot happen with an empty wall (and C++ rejects kong + last_wall_tile together).
+    game.wall.push_back(tile(9));
+    // RobKong allows only valid hu; seat 1 must not hold a copy of the robbed tile.
+    game.players[1].hand = [1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 5, 6, 28].map(tile).to_vec();
+    game.window(Phase::RobKong, 0, Some(tile(29)), now);
+    assert!(!game.has_playable_claim(1).unwrap());
+    game.players[1].hand = [1, 9, 10, 18, 19, 27, 29, 30, 31, 32, 33, 34, 34]
+        .map(tile)
+        .to_vec();
+    game.players[2].hand = [1, 3, 5, 7, 9, 10, 12, 14, 16, 18, 29, 30, 31]
+        .map(tile)
+        .to_vec();
+    game.players[3].hand = [2, 3, 5, 7, 9, 10, 12, 14, 16, 18, 29, 30, 31]
+        .map(tile)
+        .to_vec();
+    game.window(Phase::RobKong, 0, Some(tile(28)), now);
+    assert!(game.has_playable_claim(1).unwrap());
+    assert_eq!(game.unplayable_responders().unwrap(), vec![2, 3]);
+    // apply_mut matches apply.
+    let mut draft = game.clone();
+    let pass = game.action(ActPass, None, None);
+    let expected = game.apply(2, pass, now).unwrap();
+    let actual = draft.apply_mut(2, pass, now).unwrap();
+    assert_eq!(expected.len(), actual.len());
+    assert_eq!(game.unplayable_responders().unwrap(), vec![3]);
+    assert_eq!(draft.unplayable_responders().unwrap(), vec![3]);
+}
