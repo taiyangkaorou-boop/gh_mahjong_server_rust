@@ -75,16 +75,21 @@ pub struct Score {
 }
 
 impl Score {
-    /// 花牌计入支付总番，起和门槛只计非花番。
-    pub fn can_win(&self) -> bool {
-        self.total
+    /// 非花番总数（扣除 id == 81 的花牌番）。
+    pub fn non_flower_fan(&self) -> u32 {
+        (self.total
             - self
                 .fans
                 .iter()
                 .filter(|f| f.id == 81)
                 .map(|f| f.score as i32)
-                .sum::<i32>()
-            >= 8
+                .sum::<i32>())
+            .max(0) as u32
+    }
+
+    /// 花牌计入支付总番，起和门槛只计非花番。
+    pub fn can_win(&self) -> bool {
+        self.non_flower_fan() >= 8
     }
 }
 

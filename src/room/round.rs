@@ -121,6 +121,8 @@ pub(crate) struct Move {
     pub action: Vec<u8>,
 }
 
+type CachedAdvice = (u32, Vec<WaitHint>, Vec<ClaimHint>, Vec<DiscardHint>);
+
 pub(super) struct Round {
     pub game: Game,
     pub id: String,
@@ -128,7 +130,7 @@ pub(super) struct Round {
     pub step: i32,
     pub auto_pass_at: Option<Instant>,
     pub dirty_vote_clock: bool,
-    waits_cache: [Option<(u32, Vec<WaitHint>)>; 4],
+    waits_cache: [Option<CachedAdvice>; 4],
     // 以本次启动的单调时钟为锚点，不将进程内 Instant 写入数据库。
     base: Instant,
     resumed: Instant,
@@ -208,13 +210,24 @@ impl Round {
         Ok(r)
     }
 
-    pub fn cached_waits(&self, seat: usize) -> Option<&[WaitHint]> {
-        let (turn, hints) = self.waits_cache.get(seat)?.as_ref()?;
-        (*turn == self.game.turn()).then_some(hints.as_slice())
+    pub fn cached_waits(&self, seat: usize) -> Option<(&[WaitHint], &[ClaimHint], &[DiscardHint])> {
+        let (turn, hints, claims, discards) = self.waits_cache.get(seat)?.as_ref()?;
+        (*turn == self.game.turn()).then_some((
+            hints.as_slice(),
+            claims.as_slice(),
+            discards.as_slice(),
+        ))
     }
-    pub fn cache_waits(&mut self, seat: usize, turn: u32, hints: Vec<WaitHint>) {
+    pub fn cache_waits(
+        &mut self,
+        seat: usize,
+        turn: u32,
+        hints: Vec<WaitHint>,
+        claims: Vec<ClaimHint>,
+        discards: Vec<DiscardHint>,
+    ) {
         if seat < 4 && turn == self.game.turn() {
-            self.waits_cache[seat] = Some((turn, hints));
+            self.waits_cache[seat] = Some((turn, hints, claims, discards));
         }
     }
     pub fn sync_auto_pass(&mut self, delay: Option<Duration>, prev_turn: u32, now: Instant) {

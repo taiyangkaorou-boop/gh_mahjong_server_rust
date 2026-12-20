@@ -47,6 +47,11 @@ pub(crate) enum Command {
     Ranked([Peer; 4], u8),
     Practice(u32),
     BotDifficulty(u32),
+    AddBot {
+        seat: u32,
+        fill_all: bool,
+        level: u32,
+    },
     Chat {
         room_only: bool,
         text: Vec<u8>,
@@ -569,11 +574,7 @@ impl Room {
             if added == 0 {
                 return Err(Code::RoomFull);
             }
-            self.bot_level = match (level, self.bot_level) {
-                (0, 0) => 2,
-                (0, configured) => configured,
-                (explicit, _) => explicit,
-            };
+            self.resolve_bot_level(level);
             self.broadcast();
         }
         let st = self.state(String::new());
@@ -614,12 +615,22 @@ impl Room {
                 .collect(),
         })
     }
-    fn fill_empty_seats(&mut self) -> Result<usize, Code> {
+    fn bot_uid(&self, seat: usize) -> Result<i64, Code> {
         let id = self.id.parse::<i64>().map_err(|_| Code::BadState)?;
+        Ok(-(1 + 4 * id + seat as i64))
+    }
+    fn resolve_bot_level(&mut self, level: u32) {
+        self.bot_level = match (level, self.bot_level) {
+            (0, 0) => 2,
+            (0, configured) => configured,
+            (explicit, _) => explicit,
+        };
+    }
+    fn fill_empty_seats(&mut self) -> Result<usize, Code> {
         let mut added = 0;
-        for (seat, uid) in self.seats.iter_mut().enumerate() {
-            if *uid == 0 {
-                *uid = -(1 + 4 * id + seat as i64);
+        for seat in 0..4 {
+            if self.seats[seat] == 0 {
+                self.seats[seat] = self.bot_uid(seat)?;
                 self.ready[seat] = true;
                 added += 1;
             }
@@ -1109,24 +1120,28 @@ impl Room {
         if self.paused.is_some() {
             snap.awaiting_action = false;
             snap.legal_actions.clear();
-        } else if waits {
+        } else if waits && !self.ranked() {
             let turn = snap.turn_id;
-            if let Some(cached) = r.cached_waits(seat) {
-                snap.waits = cached.to_vec();
+            if let Some((cached_waits, cached_claims, cached_discards)) = r.cached_waits(seat) {
+                snap.waits = cached_waits.to_vec();
+                snap.claim_hints = cached_claims.to_vec();
+                snap.discard_hints = cached_discards.to_vec();
             } else {
-                let batch = super::waits::collect_candidates(&snap).map_err(|_| Code::BadState)?;
-                let hints = if batch.is_empty() {
-                    Vec::new()
+                let batch = super::waits::collect_advice(&snap).map_err(|_| Code::BadState)?;
+                let (hints, claims, discards) = if batch.is_empty() {
+                    (Vec::new(), Vec::new(), Vec::new())
                 } else {
-                    tokio::task::spawn_blocking(move || super::waits::score_candidates(batch))
+                    tokio::task::spawn_blocking(move || super::waits::score_advice(batch))
                         .await
                         .map_err(|_| Code::BadState)?
                         .map_err(|_| Code::BadState)?
                 };
                 if let Some(r) = self.game.as_mut() {
-                    r.cache_waits(seat, turn, hints.clone());
+                    r.cache_waits(seat, turn, hints.clone(), claims.clone(), discards.clone());
                 }
                 snap.waits = hints;
+                snap.claim_hints = claims;
+                snap.discard_hints = discards;
             }
         }
         peer.send(Envelope::with_body(
@@ -1278,6 +1293,36 @@ impl Room {
                 } else {
                     level
                 };
+                self.broadcast();
+            }
+            Command::AddBot {
+                seat,
+                fill_all,
+                level,
+            } => {
+                self.owner(uid)?;
+                self.waiting()?;
+                if self.sixteen {
+                    return Err(Code::BadState);
+                }
+                if level > 3 {
+                    return Err(Code::BadAction);
+                }
+                if fill_all {
+                    if self.fill_empty_seats()? == 0 {
+                        return Err(Code::RoomFull);
+                    }
+                } else {
+                    let s = seat as usize;
+                    let slot = self.seats.get(s).ok_or(Code::BadAction)?;
+                    if *slot != 0 {
+                        return Err(Code::RoomFull);
+                    }
+                    self.seats[s] = self.bot_uid(s)?;
+                    self.ready[s] = true;
+                }
+                self.resolve_bot_level(level);
+                self.competition = None;
                 self.broadcast();
             }
             Command::Practice(level) => {
@@ -1438,9 +1483,203 @@ mod tests {
             Err(Code::BadState)
         ));
         assert!(matches!(
+            room.request(
+                a.clone(),
+                Command::AddBot {
+                    seat: 1,
+                    fill_all: false,
+                    level: 0,
+                }
+            )
+            .await,
+            Err(Code::BadState)
+        ));
+        assert!(matches!(
             room.request(a, Command::Practice(1)).await,
             Err(Code::BadAction)
         ));
+    }
+
+    #[tokio::test]
+    async fn owner_can_add_remove_and_fill_bots_in_single_hand_friend_room() {
+        let (owner, mut owner_rx, _) = Peer::new(1, "owner".into());
+        let (guest, _guest_rx, _) = Peer::new(2, "guest".into());
+        let room = RoomHandle::spawn(
+            "000012".into(),
+            owner.clone(),
+            Duration::from_secs(20),
+            Duration::from_secs(60),
+            false,
+            Backend::Memory,
+            Some(Duration::from_millis(250)),
+        );
+        room.request(guest.clone(), Command::Join(guest.clone(), false))
+            .await
+            .unwrap();
+        assert_eq!(
+            room.request(
+                guest.clone(),
+                Command::AddBot {
+                    seat: 1,
+                    fill_all: false,
+                    level: 0,
+                }
+            )
+            .await
+            .err(),
+            Some(Code::PermDenied)
+        );
+        assert_eq!(
+            room.request(
+                owner.clone(),
+                Command::AddBot {
+                    seat: 1,
+                    fill_all: false,
+                    level: 4,
+                }
+            )
+            .await
+            .err(),
+            Some(Code::BadAction)
+        );
+        assert_eq!(
+            room.request(
+                owner.clone(),
+                Command::AddBot {
+                    seat: 4,
+                    fill_all: false,
+                    level: 0,
+                }
+            )
+            .await
+            .err(),
+            Some(Code::BadAction)
+        );
+        room.request(owner.clone(), Command::Sit(0)).await.unwrap();
+        room.request(
+            owner.clone(),
+            Command::AddBot {
+                seat: 2,
+                fill_all: false,
+                level: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let mut last_state = None;
+        while let Ok(env) = owner_rx.try_recv() {
+            if env.cmd == Cmd::S2cRoomState as i32 {
+                last_state = Some(env.decode_body::<S2cRoomState>().unwrap());
+            }
+        }
+        let state = last_state.unwrap();
+        assert!(state.seats[2].uid < 0);
+        assert!(state.seats[2].ready);
+        assert_eq!(state.seats[2].name, "电脑3");
+        assert_eq!(state.bot_level, 2);
+        let bot_uid = state.seats[2].uid;
+
+        assert_eq!(
+            room.request(
+                owner.clone(),
+                Command::AddBot {
+                    seat: 0,
+                    fill_all: false,
+                    level: 0,
+                }
+            )
+            .await
+            .err(),
+            Some(Code::RoomFull)
+        );
+        assert_eq!(
+            room.request(
+                owner.clone(),
+                Command::AddBot {
+                    seat: 2,
+                    fill_all: false,
+                    level: 0,
+                }
+            )
+            .await
+            .err(),
+            Some(Code::RoomFull)
+        );
+
+        room.request(owner.clone(), Command::Kick(bot_uid))
+            .await
+            .unwrap();
+        let mut kicked_state = None;
+        while let Ok(env) = owner_rx.try_recv() {
+            if env.cmd == Cmd::S2cRoomState as i32 {
+                kicked_state = Some(env.decode_body::<S2cRoomState>().unwrap());
+            }
+        }
+        let kicked_state = kicked_state.unwrap();
+        assert_eq!(kicked_state.seats[2].uid, 0);
+        assert!(!kicked_state.seats[2].ready);
+
+        room.request(
+            owner.clone(),
+            Command::AddBot {
+                seat: 0,
+                fill_all: true,
+                level: 3,
+            },
+        )
+        .await
+        .unwrap();
+        let mut filled_state = None;
+        while let Ok(env) = owner_rx.try_recv() {
+            if env.cmd == Cmd::S2cRoomState as i32 {
+                filled_state = Some(env.decode_body::<S2cRoomState>().unwrap());
+            }
+        }
+        let filled_state = filled_state.unwrap();
+        assert_eq!(filled_state.bot_level, 3);
+        for seat in 1..4 {
+            assert!(filled_state.seats[seat].uid < 0);
+            assert!(filled_state.seats[seat].ready);
+        }
+        assert_eq!(
+            room.request(
+                owner.clone(),
+                Command::AddBot {
+                    seat: 0,
+                    fill_all: true,
+                    level: 0,
+                }
+            )
+            .await
+            .err(),
+            Some(Code::RoomFull)
+        );
+
+        room.request(owner.clone(), Command::Ready(true))
+            .await
+            .unwrap();
+        room.request(owner.clone(), Command::Start).await.unwrap();
+        let mut dealt = false;
+        while let Ok(env) = owner_rx.try_recv() {
+            if env.cmd == Cmd::S2cDeal as i32 {
+                dealt = true;
+            }
+        }
+        assert!(dealt);
+        assert_eq!(
+            room.request(
+                owner.clone(),
+                Command::AddBot {
+                    seat: 1,
+                    fill_all: false,
+                    level: 0,
+                }
+            )
+            .await
+            .err(),
+            Some(Code::BadState)
+        );
+        room.stop().await;
     }
     #[tokio::test]
     async fn practice_starts_three_bots_and_rejects_a_second_start() {
@@ -1727,6 +1966,22 @@ mod tests {
             .unwrap();
         room.play(0, discard, Instant::now()).await.unwrap();
         assert_ne!(room.game.as_ref().unwrap().game.turn(), turn);
+        assert!(room.game.as_ref().unwrap().cached_waits(0).is_none());
+    }
+
+    #[tokio::test]
+    async fn ranked_snapshot_disables_waits_and_claim_hints() {
+        let (mut room, peers, mut rxs) = memory_room_with_deal(None);
+        room.competition = Some(Competition::ranked([1, 2, 3, 4], 4).unwrap());
+        room.snapshot(&peers[0], 1, true).await.unwrap();
+        let snap = rxs[0]
+            .try_recv()
+            .unwrap()
+            .decode_body::<S2cGameSnapshot>()
+            .unwrap();
+        assert!(snap.waits.is_empty());
+        assert!(snap.claim_hints.is_empty());
+        assert!(snap.discard_hints.is_empty());
         assert!(room.game.as_ref().unwrap().cached_waits(0).is_none());
     }
 }

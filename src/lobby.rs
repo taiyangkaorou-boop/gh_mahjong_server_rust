@@ -266,8 +266,25 @@ impl Lobby {
                 break id;
             }
         };
-        let free = Duration::from_secs(if turn == 0 { 10 } else { turn.clamp(3, 120) }.into());
-        let reserve = Duration::from_secs(if extra == 0 { 20 } else { extra.clamp(1, 300) }.into());
+const DEFAULT_TURN_SECS: u32 = 20;
+const DEFAULT_EXTRA_SECS: u32 = 60;
+
+        let free = Duration::from_secs(
+            if turn == 0 {
+                DEFAULT_TURN_SECS
+            } else {
+                turn.clamp(3, 120)
+            }
+            .into(),
+        );
+        let reserve = Duration::from_secs(
+            if extra == 0 {
+                DEFAULT_EXTRA_SECS
+            } else {
+                extra.clamp(1, 300)
+            }
+            .into(),
+        );
         Ok((
             id.clone(),
             RoomHandle::spawn(
@@ -775,6 +792,51 @@ mod tests {
         assert_eq!(lobby.route(&b, Command::Sit(1)).await, Err(Code::BadState));
         lobby.close().await;
     }
+    #[tokio::test]
+    async fn default_room_uses_20_plus_60_decision_clock() {
+        let lobby = Lobby::new(Backend::Memory, 2);
+        let (owner, mut owner_rx, _) = Peer::new(1, "owner".into());
+        let (custom, mut custom_rx, _) = Peer::new(2, "custom".into());
+        lobby.connect(owner.clone(), 1, SessionGuard::Test).await;
+        lobby.connect(custom.clone(), 1, SessionGuard::Test).await;
+        lobby
+            .create(&owner, C2sRoomCreate::default(), None)
+            .await
+            .unwrap();
+        let mut default_state = None;
+        while let Ok(env) = owner_rx.try_recv() {
+            if env.cmd == Cmd::S2cRoomState as i32 {
+                default_state = Some(env.decode_body::<S2cRoomState>().unwrap());
+            }
+        }
+        let default_state = default_state.expect("expected default room state");
+        assert_eq!(default_state.turn_sec, 20);
+        assert_eq!(default_state.extra_sec, 60);
+
+        lobby
+            .create(
+                &custom,
+                C2sRoomCreate {
+                    turn_sec: 15,
+                    extra_sec: 45,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let mut custom_state = None;
+        while let Ok(env) = custom_rx.try_recv() {
+            if env.cmd == Cmd::S2cRoomState as i32 {
+                custom_state = Some(env.decode_body::<S2cRoomState>().unwrap());
+            }
+        }
+        let custom_state = custom_state.expect("expected custom room state");
+        assert_eq!(custom_state.turn_sec, 15);
+        assert_eq!(custom_state.extra_sec, 45);
+        lobby.close().await;
+    }
+
     #[tokio::test]
     async fn four_players_match_once_and_receive_private_deals() {
         let lobby = Lobby::new(Backend::Memory, 2);
