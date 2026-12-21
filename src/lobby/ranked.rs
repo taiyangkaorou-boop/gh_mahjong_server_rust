@@ -135,7 +135,10 @@ impl Lobby {
                 continue;
             };
             let participants = [a.clone(), b, c, d];
-            let Ok((id, room)) = self.new_room(&dir, &a, 0, 0, hands == 16) else {
+            let Ok(config) = RoomConfig::for_ranked(hands) else {
+                return;
+            };
+            let Ok((id, room)) = self.new_room(&dir, &a, config) else {
                 return;
             };
             // 新建房间的首条命令先入队。重连、离线、退桌不能抢在开桌之前。

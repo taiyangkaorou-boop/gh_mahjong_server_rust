@@ -352,3 +352,97 @@ fn unplayable_responders_preserve_claims_and_rob_kong_hu() {
     assert_eq!(game.unplayable_responders().unwrap(), vec![3]);
     assert_eq!(draft.unplayable_responders().unwrap(), vec![3]);
 }
+
+#[test]
+fn custom_min_fan_no_flowers_and_forbid_false_hu_rules() {
+    let now = Instant::now();
+    // No flowers: 136-tile wall deals cleanly with zero flowers and 83 tiles left.
+    let no_flower_wall = Game::shuffled_wall_with_flowers(&mut StdRng::seed_from_u64(19), false);
+    let (mut g, frames) = Game::deal_with_rules(
+        no_flower_wall.clone(),
+        now,
+        Duration::from_secs(20),
+        Duration::from_secs(60),
+        1,
+        GameRules {
+            min_fan: 1,
+            has_flowers: false,
+            is_false_hu_allowed: false,
+        },
+    )
+    .unwrap();
+    assert!(frames.iter().all(|f| f.envelope.cmd == Cmd::S2cDeal as i32));
+    assert_eq!(g.wall.len(), 83);
+    assert!(g.players.iter().all(|p| p.flowers.is_empty()));
+
+    // Reject 144-tile wall or any flower tile when has_flowers == false.
+    assert!(
+        Game::deal_with_rules(
+            Game::shuffled_wall(&mut StdRng::seed_from_u64(19)),
+            now,
+            Duration::from_secs(20),
+            Duration::from_secs(60),
+            1,
+            GameRules {
+                has_flowers: false,
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+    let mut poisoned = no_flower_wall;
+    poisoned[0] = tile(35);
+    assert!(
+        Game::deal_with_rules(
+            poisoned,
+            now,
+            Duration::from_secs(20),
+            Duration::from_secs(60),
+            1,
+            GameRules {
+                has_flowers: false,
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+
+    // Forbid false hu: invalid ActHu in SelfAct is rejected without ending the game.
+    let turn = g.turn();
+    assert!(g.apply(0, g.action(ActHu, None, None), now).is_err());
+    assert_eq!(g.turn(), turn);
+    assert!(g.settlement.is_none());
+
+    // Low-fan winning hand (2-fan south pung only) wins when min_fan <= 2, rejected at min_fan = 8.
+    let standing = [29, 29, 29, 1, 2, 3, 10, 11, 12, 23, 24, 25, 7].map(tile);
+    g.players[0].hand = standing.to_vec();
+    g.players[0].hand.push(tile(7));
+    g.drawn = Some(tile(7));
+    g.window(Phase::SelfAct, 0, None, now);
+    g.rules.min_fan = 8;
+    assert!(g.apply(0, g.action(ActHu, None, None), now).is_err());
+    assert!(g.settlement.is_none());
+    g.rules.min_fan = 2;
+    g.apply(0, g.action(ActHu, None, None), now).unwrap();
+    assert_eq!(g.settlement.as_ref().unwrap().hu_kind, 1);
+
+    // Even at min_fan == 0, non-winning hand is still rejected.
+    let (mut non_win, _) = Game::deal_with_rules(
+        Game::shuffled_wall(&mut StdRng::seed_from_u64(390)),
+        now,
+        Duration::from_secs(20),
+        Duration::from_secs(60),
+        1,
+        GameRules {
+            min_fan: 0,
+            has_flowers: true,
+            is_false_hu_allowed: false,
+        },
+    )
+    .unwrap();
+    non_win.players[0].hand = [1, 3, 5, 7, 9, 10, 12, 14, 16, 18, 28, 29, 30, 31]
+        .map(tile)
+        .to_vec();
+    non_win.drawn = Some(tile(31));
+    assert!(non_win.apply(0, non_win.action(ActHu, None, None), now).is_err());
+}

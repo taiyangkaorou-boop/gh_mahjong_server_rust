@@ -388,7 +388,7 @@ impl Store {
         if let Some(v) = &result.competition {
             let total = match v.total_hands {
                 0 => 16,
-                4 | 8 | 16 if v.ranked => v.total_hands,
+                4 | 8 | 16 => v.total_hands,
                 _ => return Err(conflict()),
             };
             if v.players != m.players
@@ -605,6 +605,7 @@ mod tests {
             result: vec![],
             ballot: vec![],
             vote_elapsed: None,
+            rules: None,
         };
         db.start_hand(&h, None, [None; 4]).await?;
         let action = Move {
@@ -658,6 +659,7 @@ mod tests {
             result: vec![],
             ballot: vec![],
             vote_elapsed: Some(Duration::from_secs(2)),
+            rules: None,
         };
         db.start_hand(&h, None, [None; 4]).await?;
         let m = |seat: usize, secs: u64| Move {
@@ -755,6 +757,7 @@ mod tests {
                     result: vec![],
                     ballot: vec![],
                     vote_elapsed: None,
+                    rules: None,
                 };
                 if n == 1 {
                     assert!(matches!(

@@ -60,6 +60,7 @@ async fn overview_is_disabled_without_a_token_and_requires_the_gm_header() -> Re
         &C2sWatch {
             room_id: room.room_id.clone(),
             mode: WatchMode::Delayed.into(),
+            ..Default::default()
         },
     )
     .await?;

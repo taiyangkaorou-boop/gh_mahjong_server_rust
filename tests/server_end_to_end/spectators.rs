@@ -7,6 +7,7 @@ async fn watch(p: &mut Client, room_id: &str, mode: WatchMode) -> Result<()> {
         &C2sWatch {
             mode: mode.into(),
             room_id: room_id.into(),
+            ..Default::default()
         },
     )
     .await
@@ -131,6 +132,7 @@ async fn live_view_is_public_and_never_grants_a_seat_or_replay() -> Result<()> {
             &C2sRoomJoin {
                 room_id: info.room_id.clone(),
                 accept_sixteen: false,
+                ..Default::default()
             },
         )
         .await?;

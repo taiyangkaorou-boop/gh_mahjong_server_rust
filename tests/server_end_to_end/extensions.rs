@@ -98,6 +98,7 @@ async fn bot_difficulty_is_owner_only_and_locked_from_deal_to_settlement() -> Re
             &C2sRoomJoin {
                 room_id: room.room_id.clone(),
                 accept_sixteen: false,
+                ..Default::default()
             },
         )
         .await?;
@@ -145,5 +146,339 @@ async fn bot_difficulty_is_owner_only_and_locked_from_deal_to_settlement() -> Re
     rejected(&mut owner, Code::BadState).await?;
     owner.act(ActionType::ActHu, d.turn_id, 0).await?;
     owner.until(Cmd::S2cSettle).await?;
+    s.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable GBMJ_TEST_DATABASE_URL"]
+async fn friend_room_settings_support_clock_presets_custom_validation_and_east_format() -> Result<()>
+{
+    let _exclusive = SERVER.lock().await;
+    let s = Running::open().await?;
+
+    // Check clock presets and custom 5+0 creation plus invalid 4+0 rejection.
+    for (preset, expected_turn, expected_extra) in [
+        (ClockPreset::Standard, 20, 60),
+        (ClockPreset::NoReserve, 20, 0),
+        (ClockPreset::Fast, 5, 60),
+        (ClockPreset::Long, 200, 200),
+    ] {
+        let mut p = s.player().await?;
+        p.send(
+            Cmd::C2sRoomCreate,
+            &C2sRoomCreate {
+                settings: Some(RoomSettings {
+                    clock_preset: preset.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let state = p
+            .until(Cmd::S2cRoomState)
+            .await?
+            .decode_body::<S2cRoomState>()?;
+        ensure!(state.turn_sec == expected_turn && state.extra_sec == expected_extra);
+        let settings = state.settings.context("settings")?;
+        ensure!(
+            settings.clock_preset == preset as i32
+                && settings.turn_sec == expected_turn
+                && settings.extra_sec == expected_extra
+        );
+    }
+
+    let mut invalid = s.player().await?;
+    invalid
+        .send(
+            Cmd::C2sRoomCreate,
+            &C2sRoomCreate {
+                settings: Some(RoomSettings {
+                    clock_preset: ClockPreset::Custom.into(),
+                    turn_sec: 4,
+                    extra_sec: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    rejected(&mut invalid, Code::BadAction).await?;
+
+    invalid
+        .send(
+            Cmd::C2sRoomCreate,
+            &C2sRoomCreate {
+                settings: Some(RoomSettings {
+                    clock_preset: ClockPreset::Custom.into(),
+                    turn_sec: 5,
+                    extra_sec: 0,
+                    game_mode: RoomGameMode::Single.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let custom_state = invalid
+        .until(Cmd::S2cRoomState)
+        .await?
+        .decode_body::<S2cRoomState>()?;
+    ensure!(custom_state.turn_sec == 5 && custom_state.extra_sec == 0);
+
+    // Create an East (4-hand) friend room with 20+0 clock.
+    let mut players = Vec::new();
+    for _ in 0..4 {
+        players.push(s.player().await?);
+    }
+    players[0]
+        .send(
+            Cmd::C2sRoomCreate,
+            &C2sRoomCreate {
+                settings: Some(RoomSettings {
+                    clock_preset: ClockPreset::NoReserve.into(),
+                    game_mode: RoomGameMode::East.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let room = players[0]
+        .until(Cmd::S2cRoomState)
+        .await?
+        .decode_body::<S2cRoomState>()?;
+    let settings = room.settings.context("east room settings")?;
+    ensure!(
+        !room.sixteen
+            && settings.game_mode == RoomGameMode::East as i32
+            && settings.total_hands == 4
+            && settings.turn_sec == 20
+            && settings.extra_sec == 0
+    );
+
+    // Legacy join without accept_sixteen and bot fill must both be rejected.
+    players[1]
+        .send(
+            Cmd::C2sRoomJoin,
+            &C2sRoomJoin {
+                room_id: room.room_id.clone(),
+                accept_sixteen: false,
+                ..Default::default()
+            },
+        )
+        .await?;
+    rejected(&mut players[1], Code::BadState).await?;
+    players[0]
+        .send(
+            Cmd::C2sRoomAddBot,
+            &C2sRoomAddBot {
+                seat: 1,
+                fill_all: false,
+                bot_level: 2,
+            },
+        )
+        .await?;
+    rejected(&mut players[0], Code::BadState).await?;
+
+    for (seat, p) in players.iter_mut().enumerate() {
+        if seat > 0 {
+            p.send(
+                Cmd::C2sRoomJoin,
+                &C2sRoomJoin {
+                    room_id: room.room_id.clone(),
+                    accept_sixteen: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            p.until(Cmd::S2cRoomState).await?;
+        }
+        p.send(Cmd::C2sRoomSit, &C2sRoomSit { seat: seat as u32 })
+            .await?;
+        p.until(Cmd::S2cRoomState).await?;
+        p.send(Cmd::C2sRoomReady, &C2sRoomReady { ready: true })
+            .await?;
+        p.until(Cmd::S2cRoomState).await?;
+    }
+    players[0].send(Cmd::C2sRoomStart, &C2sRoomStart {}).await?;
+    let mut turn = 0;
+    for p in &mut players {
+        let deal = p.until(Cmd::S2cDeal).await?.decode_body::<S2cDeal>()?;
+        let comp = deal.competition.context("east competition deal")?;
+        ensure!(
+            !comp.ranked
+                && comp.hand == 1
+                && comp.total_hands == 4
+                && deal.turn_ms == 20_000
+                && deal.extra_left_ms == [0; 4]
+        );
+        if deal.seat == 0 {
+            turn = deal.turn_id;
+        }
+    }
+    let overview = s
+        .http
+        .get(format!("http://{}/gm/api/overview", s.base))
+        .header("X-GM-Token", ADMIN)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let entry = overview["rooms"]
+        .as_array()
+        .context("rooms")?
+        .iter()
+        .find(|r| r["room_id"] == room.room_id)
+        .context("east room in overview")?;
+    ensure!(entry["total_hands"] == 4 && entry["turn_sec"] == 20 && entry["extra_sec"] == 0);
+
+    players[0].act(ActionType::ActHu, turn, 0).await?;
+    let settle = players[0]
+        .until(Cmd::S2cSettle)
+        .await?
+        .decode_body::<S2cSettle>()?;
+    let comp = settle.competition.context("east competition settle")?;
+    ensure!(!comp.ranked && comp.hand == 1 && comp.total_hands == 4 && !comp.complete);
+
+    let detail = s
+        .http
+        .get(format!("http://{}/v1/series/{}", s.base, comp.id))
+        .bearer_auth(&players[0].token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    ensure!(
+        detail["total_hands"] == 4 && detail["ranked"] == false && detail["completed_hands"] == 1
+    );
+    let rating = s
+        .http
+        .get(format!("http://{}/v1/rating", s.base))
+        .bearer_auth(&players[0].token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    ensure!(rating["rated_series"] == 0);
+    s.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable GBMJ_TEST_DATABASE_URL"]
+async fn friend_room_extended_options_enforce_privacy_policies_and_rules() -> Result<()> {
+    let _exclusive = SERVER.lock().await;
+    let s = Running::open().await?;
+    let mut owner = s.player().await?;
+    let mut friend = s.player().await?;
+    let mut stranger = s.player().await?;
+    owner
+        .send(Cmd::C2sFriendAsk, &C2sFriendAsk { peer: friend.uid })
+        .await?;
+    friend.until(Cmd::S2cFriendSync).await?;
+    friend
+        .send(
+            Cmd::C2sFriendResp,
+            &C2sFriendResp {
+                peer: owner.uid,
+                accept: true,
+            },
+        )
+        .await?;
+    friend.until(Cmd::S2cFriendSync).await?;
+    owner
+        .send(
+            Cmd::C2sRoomCreate,
+            &C2sRoomCreate {
+                settings: Some(RoomSettings {
+                    game_mode: RoomGameMode::Single.into(),
+                    min_fan: Some(1),
+                    hints_policy: HintsPolicy::Disabled.into(),
+                    watch_policy: WatchPolicy::Disabled.into(),
+                    chat_policy: ChatPolicy::Disabled.into(),
+                    flower_policy: FlowerPolicy::NoFlowers.into(),
+                    false_hu_policy: FalseHuPolicy::Forbid.into(),
+                    allow_bots: Some(false),
+                    friends_only: true,
+                    ..Default::default()
+                }),
+                password: "secret".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let state = owner
+        .until(Cmd::S2cRoomState)
+        .await?
+        .decode_body::<S2cRoomState>()?;
+    let settings = state.settings.context("settings")?;
+    ensure!(
+        settings.has_password
+            && settings.friends_only
+            && settings.min_fan == Some(1)
+            && settings.hints_policy == HintsPolicy::Disabled as i32
+            && settings.watch_policy == WatchPolicy::Disabled as i32
+            && settings.chat_policy == ChatPolicy::Disabled as i32
+            && settings.flower_policy == FlowerPolicy::NoFlowers as i32
+            && settings.false_hu_policy == FalseHuPolicy::Forbid as i32
+            && settings.allow_bots == Some(false)
+    );
+    owner
+        .send(
+            Cmd::C2sChat,
+            &C2sChat {
+                text: b"hi".to_vec(),
+                room_only: true,
+            },
+        )
+        .await?;
+    rejected(&mut owner, Code::PermDenied).await?;
+    stranger
+        .send(
+            Cmd::C2sRoomJoin,
+            &C2sRoomJoin {
+                room_id: state.room_id.clone(),
+                accept_sixteen: false,
+                password: "secret".into(),
+            },
+        )
+        .await?;
+    rejected(&mut stranger, Code::PermDenied).await?;
+    friend
+        .send(
+            Cmd::C2sRoomJoin,
+            &C2sRoomJoin {
+                room_id: state.room_id.clone(),
+                accept_sixteen: false,
+                password: "wrong".into(),
+            },
+        )
+        .await?;
+    rejected(&mut friend, Code::PermDenied).await?;
+    friend
+        .send(
+            Cmd::C2sRoomJoin,
+            &C2sRoomJoin {
+                room_id: state.room_id.clone(),
+                accept_sixteen: false,
+                password: "secret".into(),
+            },
+        )
+        .await?;
+    friend.until(Cmd::S2cRoomState).await?;
+    stranger
+        .send(
+            Cmd::C2sWatch,
+            &C2sWatch {
+                mode: WatchMode::Delayed.into(),
+                room_id: state.room_id.clone(),
+                password: "secret".into(),
+            },
+        )
+        .await?;
+    rejected(&mut stranger, Code::PermDenied).await?;
     s.shutdown().await
 }

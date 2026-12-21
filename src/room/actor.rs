@@ -2,6 +2,7 @@
 use super::{
     competition::{BREAK_SECS, Competition, RECOVERY_SECS},
     round::{Header, Move, Round},
+    settings::RoomConfig,
     state_machine::{Game, GameError, SeatFrame},
     timer::millis,
 };
@@ -26,7 +27,11 @@ mod spectators;
 use spectators::Audience;
 
 pub(crate) enum Command {
-    Join(Peer, bool),
+    Join {
+        peer: Peer,
+        accept_sixteen: bool,
+        password: String,
+    },
     Sit(u32),
     Ready(bool),
     Dissolve(C2sDissolve),
@@ -41,6 +46,7 @@ pub(crate) enum Command {
         mode: WatchMode,
         seq: u32,
         join: bool,
+        password: String,
     },
     Invite(Peer),
     Match([Peer; 4]),
@@ -88,6 +94,8 @@ pub(crate) struct RoomView {
     phase: u32,
     seats: Vec<SeatView>,
     added: usize,
+    turn_sec: u32,
+    extra_sec: u32,
     sixteen: bool,
     ranked: bool,
     hand: u8,
@@ -96,6 +104,10 @@ pub(crate) struct RoomView {
     spectators: usize,
     delayed_spectators: usize,
     total_hands: u8,
+    min_fan: u32,
+    allow_bots: bool,
+    friends_only: bool,
+    has_password: bool,
     mode: i32,
     match_id: Option<String>,
     series_id: Option<String>,
@@ -118,13 +130,29 @@ pub(crate) enum Backend {
     Postgres(Store),
     #[cfg(test)]
     Memory,
+    #[cfg(test)]
+    MemoryFriends(std::sync::Arc<HashSet<(i64, i64)>>),
 }
 impl Backend {
     pub(crate) fn store(&self) -> Option<&Store> {
         match self {
             Self::Postgres(store) => Some(store),
             #[cfg(test)]
-            Self::Memory => None,
+            Self::Memory | Self::MemoryFriends(_) => None,
+        }
+    }
+    async fn are_friends(&self, a: i64, b: i64) -> Result<bool, Code> {
+        match self {
+            Self::Postgres(store) => {
+                match tokio::time::timeout(Duration::from_secs(2), store.are_friends(a, b)).await {
+                    Ok(Ok(value)) => Ok(value),
+                    _ => Err(Code::BadState),
+                }
+            }
+            #[cfg(test)]
+            Self::Memory => Ok(false),
+            #[cfg(test)]
+            Self::MemoryFriends(pairs) => Ok(pairs.contains(&(a.min(b), a.max(b)))),
         }
     }
 }
@@ -178,9 +206,7 @@ impl RoomHandle {
     pub fn spawn(
         id: String,
         owner: Peer,
-        free: Duration,
-        reserve: Duration,
-        sixteen: bool,
+        config: RoomConfig,
         backend: Backend,
         auto_pass: Option<Duration>,
     ) -> Self {
@@ -190,15 +216,14 @@ impl RoomHandle {
             members: HashMap::from([(owner.uid(), owner)]),
             names: HashMap::new(),
             offline: HashSet::new(),
+            invited: HashSet::new(),
             seats: [0; 4],
             ready: [false; 4],
             game: None,
             practice_test: false,
             bot_level: 0,
             mode: MatchMode::Unknown,
-            free,
-            reserve,
-            sixteen,
+            config,
             competition: None,
             between: None,
             paused: None,
@@ -217,6 +242,12 @@ impl RoomHandle {
     ) -> Result<RestoredRoom, GameError> {
         let now = Instant::now();
         let result = h.intermission()?;
+        let config = RoomConfig::from_restored(
+            h.free_secs,
+            h.reserve_secs,
+            h.competition.as_ref(),
+            h.rules.as_ref(),
+        )?;
         let ballot = Ballot::restore(&h.room, h.seats, &h.ballot, now)?;
         let game = if result.is_none() {
             Some(Round::restore(&h, moves, now)?)
@@ -229,18 +260,14 @@ impl RoomHandle {
             members: HashMap::new(),
             names: h.seats.into_iter().zip(h.names).collect(),
             offline: h.seats.into_iter().filter(|&u| u > 0).collect(),
+            invited: HashSet::new(),
             seats: h.seats,
             ready: [true; 4],
             game,
             practice_test: h.practice_test,
             bot_level: h.bot_level,
             mode: MatchMode::try_from(h.mode).map_err(|_| GameError::BadAction)?,
-            free: Duration::from_secs(h.free_secs),
-            reserve: Duration::from_secs(h.reserve_secs),
-            sixteen: h
-                .competition
-                .as_ref()
-                .is_some_and(|c| c.total_hands() == 16),
+            config,
             competition: h.competition,
             between: result.map(|r| (now, r)),
             paused: None,
@@ -321,15 +348,14 @@ struct Room {
     members: HashMap<i64, Peer>,
     names: HashMap<i64, String>,
     offline: HashSet<i64>,
+    invited: HashSet<i64>,
     seats: [i64; 4],
     ready: [bool; 4],
     game: Option<Round>,
     practice_test: bool,
     bot_level: u32,
     mode: MatchMode,
-    free: Duration,
-    reserve: Duration,
-    sixteen: bool,
+    config: RoomConfig,
     competition: Option<Competition>,
     between: Option<(Instant, S2cSettle)>,
     paused: Option<Instant>,
@@ -343,6 +369,24 @@ struct Room {
 impl Room {
     fn locked(&self) -> bool {
         self.game.is_some() || self.between.is_some()
+    }
+    fn can_use_bots(&self) -> bool {
+        !self.config.is_series() && self.config.is_bots_allowed
+    }
+    async fn check_room_access(&self, uid: i64, password: &str) -> Result<(), Code> {
+        if self.members.contains_key(&uid) || self.seat(uid).is_ok() || self.owner == uid {
+            return Ok(());
+        }
+        if !self.config.verify_password(password) {
+            return Err(Code::PermDenied);
+        }
+        if self.config.is_friends_only
+            && !self.invited.contains(&uid)
+            && !self.backend.are_friends(self.owner, uid).await?
+        {
+            return Err(Code::PermDenied);
+        }
+        Ok(())
     }
     fn ranked(&self) -> bool {
         self.competition
@@ -470,14 +514,17 @@ impl Room {
                 if let Some(s) = (0..4).find(|&i| self.seats[i] < 0 && next.awaiting(i)) {
                     let view = next.snapshot(s, time).map_err(|_| Code::BadState)?;
                     let level = self.bot_level;
+                    let min_fan = self.config.min_fan;
                     let a = if level >= 2 {
-                        tokio::task::spawn_blocking(move || super::bot::choose(&view, level))
-                            .await
-                            .map_err(|_| Code::BadState)?
-                            .map_err(|_| Code::BadState)?
-                            .ok_or(Code::BadState)?
+                        tokio::task::spawn_blocking(move || {
+                            super::bot::choose_with_min_fan(&view, level, min_fan)
+                        })
+                        .await
+                        .map_err(|_| Code::BadState)?
+                        .map_err(|_| Code::BadState)?
+                        .ok_or(Code::BadState)?
                     } else {
-                        super::bot::choose(&view, level)
+                        super::bot::choose_with_min_fan(&view, level, min_fan)
                             .map_err(|_| Code::BadState)?
                             .ok_or(Code::BadState)?
                     };
@@ -567,7 +614,7 @@ impl Room {
         let mut added = 0;
         if let Some(level) = fill {
             self.waiting()?;
-            if self.sixteen || level > 3 {
+            if !self.can_use_bots() || level > 3 {
                 return Err(Code::BadState);
             }
             added = self.fill_empty_seats()?;
@@ -585,7 +632,11 @@ impl Room {
             total_hands: self
                 .competition
                 .as_ref()
-                .map_or(if self.sixteen { 16 } else { 1 }, Competition::total_hands),
+                .map_or(self.config.total_hands(), Competition::total_hands),
+            min_fan: self.config.min_fan,
+            allow_bots: self.can_use_bots(),
+            friends_only: self.config.is_friends_only,
+            has_password: self.config.has_password(),
             mode: self.mode.into(),
             match_id: self.current_match().map(str::to_owned),
             series_id: self.competition.as_ref().map(|c| c.id.clone()),
@@ -595,7 +646,9 @@ impl Room {
             owner: st.owner,
             phase: st.phase,
             added,
-            sixteen: self.sixteen,
+            turn_sec: self.config.turn_sec,
+            extra_sec: self.config.extra_sec,
+            sixteen: self.config.is_sixteen(),
             ranked: self.ranked(),
             hand: self.competition.as_ref().map_or(0, |c| c.hand),
             bot_level: self.bot_level,
@@ -675,9 +728,10 @@ impl Room {
                 .collect(),
             invite_hint: hint,
             practice_test: self.practice_test,
-            turn_sec: self.free.as_secs() as u32,
-            extra_sec: self.reserve.as_secs() as u32,
-            sixteen: self.sixteen,
+            turn_sec: self.config.turn_sec,
+            extra_sec: self.config.extra_sec,
+            sixteen: self.config.is_sixteen(),
+            settings: Some(self.config.to_proto()),
             competition: self.competition.as_ref().map(Competition::view),
             bot_level: self.bot_level,
             recovery_ms: self.recovery_ms(),
@@ -734,8 +788,8 @@ impl Room {
             owner: self.owner,
             seats,
             names: seats.map(|uid| self.name(uid)),
-            free_secs: self.free.as_secs(),
-            reserve_secs: self.reserve.as_secs(),
+            free_secs: u64::from(self.config.turn_sec),
+            reserve_secs: u64::from(self.config.extra_sec),
             practice_test: self.practice_test,
             bot_level: self.bot_level,
             competition,
@@ -745,18 +799,24 @@ impl Room {
             result: vec![],
             ballot: self.encode_vote(Instant::now()),
             vote_elapsed: None,
+            rules: self.config.persisted_rules(),
         }
     }
     async fn start(&mut self, requested: MatchMode, ranked_hands: Option<u8>) -> Result<(), Code> {
         if self.game.is_some()
             || self.seats.contains(&0)
             || self.ready.contains(&false)
-            || self.sixteen
+            || self.config.is_series()
                 && (self.seats.iter().any(|&u| u < 0) || !self.seats.contains(&self.owner))
         {
             return Err(Code::BadState);
         }
         let previous = self.between.as_ref().map(|(_, s)| s.match_id.as_str());
+        let mut opening_seats = self.seats;
+        if previous.is_none() && self.config.is_random_seats() {
+            use rand::seq::SliceRandom;
+            opening_seats.shuffle(&mut rand::rng());
+        }
         let competition = if previous.is_some() {
             let mut c = self.competition.clone().ok_or(Code::BadState)?;
             if !c.advance() {
@@ -764,12 +824,28 @@ impl Room {
             }
             Some(c)
         } else if let Some(hands) = ranked_hands {
-            Some(Competition::ranked(self.seats, hands).ok_or(Code::BadAction)?)
+            Some(Competition::ranked(opening_seats, hands).ok_or(Code::BadAction)?)
+        } else if self.config.is_series() {
+            if self.config.is_legacy_sixteen {
+                Some(Competition::new(
+                    opening_seats,
+                    requested == MatchMode::Ranked,
+                ))
+            } else {
+                Some(
+                    Competition::with_options(
+                        opening_seats,
+                        requested == MatchMode::Ranked,
+                        self.config.total_hands(),
+                        requested != MatchMode::Ranked && self.config.is_fixed_seat_rotation(),
+                    )
+                    .ok_or(Code::BadAction)?,
+                )
+            }
         } else {
-            self.sixteen
-                .then(|| Competition::new(self.seats, requested == MatchMode::Ranked))
+            None
         };
-        let seats = competition.as_ref().map_or(self.seats, Competition::seats);
+        let seats = competition.as_ref().map_or(opening_seats, Competition::seats);
         let since = Instant::now();
         let mut h = self.header(
             format!("{:032x}", rand::random::<u128>()),
@@ -793,7 +869,7 @@ impl Room {
             requested
         };
         h.mode = mode.into();
-        h.wall = Game::shuffled_wall(&mut rand::rng())
+        h.wall = Game::shuffled_wall_with_flowers(&mut rand::rng(), self.config.has_flowers())
             .into_iter()
             .map(Tile::wire)
             .collect();
@@ -1120,14 +1196,15 @@ impl Room {
         if self.paused.is_some() {
             snap.awaiting_action = false;
             snap.legal_actions.clear();
-        } else if waits && !self.ranked() {
+        } else if waits && !self.ranked() && self.config.is_hints_enabled() {
             let turn = snap.turn_id;
             if let Some((cached_waits, cached_claims, cached_discards)) = r.cached_waits(seat) {
                 snap.waits = cached_waits.to_vec();
                 snap.claim_hints = cached_claims.to_vec();
                 snap.discard_hints = cached_discards.to_vec();
             } else {
-                let batch = super::waits::collect_advice(&snap).map_err(|_| Code::BadState)?;
+                let batch = super::waits::collect_advice_with_min_fan(&snap, self.config.min_fan)
+                    .map_err(|_| Code::BadState)?;
                 let (hints, claims, discards) = if batch.is_empty() {
                     (Vec::new(), Vec::new(), Vec::new())
                 } else {
@@ -1156,7 +1233,7 @@ impl Room {
         let uid = peer.uid();
         if !matches!(
             cmd,
-            Command::Join(..) | Command::Online(_) | Command::Watch { join: true, .. }
+            Command::Join { .. } | Command::Online(_) | Command::Watch { join: true, .. }
         ) && !self
             .members
             .get(&uid)
@@ -1170,10 +1247,15 @@ impl Room {
             _ => None,
         };
         match cmd {
-            Command::Join(p, accept_sixteen) => {
-                if self.sixteen && !accept_sixteen || self.ranked() {
+            Command::Join {
+                peer: p,
+                accept_sixteen,
+                password,
+            } => {
+                if self.config.is_series() && !accept_sixteen || self.ranked() {
                     return Err(Code::BadState);
                 }
+                self.check_room_access(uid, &password).await?;
                 if !self.can_add_member(uid) {
                     return Err(Code::RoomFull);
                 }
@@ -1282,7 +1364,7 @@ impl Room {
             Command::BotDifficulty(level) => {
                 self.owner(uid)?;
                 self.waiting()?;
-                if self.sixteen {
+                if !self.can_use_bots() {
                     return Err(Code::BadState);
                 }
                 if level > 3 {
@@ -1302,7 +1384,7 @@ impl Room {
             } => {
                 self.owner(uid)?;
                 self.waiting()?;
-                if self.sixteen {
+                if !self.can_use_bots() {
                     return Err(Code::BadState);
                 }
                 if level > 3 {
@@ -1328,7 +1410,7 @@ impl Room {
             Command::Practice(level) => {
                 self.owner(uid)?;
                 self.waiting()?;
-                if level > 3 || self.sixteen {
+                if level > 3 || !self.can_use_bots() {
                     return Err(Code::BadAction);
                 }
                 self.seats[0] = uid;
@@ -1347,7 +1429,7 @@ impl Room {
                 }
                 self.ready = [true; 4];
                 self.start(
-                    if self.sixteen || ranked_hands.is_some() {
+                    if self.config.is_series() || ranked_hands.is_some() {
                         MatchMode::Ranked
                     } else {
                         MatchMode::Casual
@@ -1358,6 +1440,9 @@ impl Room {
             }
             Command::Invite(p) => {
                 self.waiting()?;
+                if uid == self.owner {
+                    self.invited.insert(p.uid());
+                }
                 p.send(Envelope::with_body(
                     0,
                     Cmd::S2cRoomState,
@@ -1366,7 +1451,17 @@ impl Room {
                 ));
             }
             Command::Snapshot(seq, waits) => self.snapshot(&peer, seq, waits).await?,
-            Command::Watch { mode, seq, .. } => self.watch(peer, mode, seq)?,
+            Command::Watch {
+                mode,
+                seq,
+                join,
+                password,
+            } => {
+                if join {
+                    self.check_room_access(uid, &password).await?;
+                }
+                self.watch(peer, mode, seq)?;
+            }
             Command::Dissolve(request) => return self.vote(uid, request, Instant::now()).await,
             Command::Action(act) => {
                 let seat = self.seat(uid)?;
@@ -1378,7 +1473,11 @@ impl Room {
                 self.play(seat, act, Instant::now()).await?;
             }
             Command::Chat { room_only, text } => {
-                if self.restrict_live(uid) || self.ranked() && self.game.is_some() {
+                if self.restrict_live(uid)
+                    || (self.ranked() && self.game.is_some())
+                    || self.config.chat_policy == ChatPolicy::Disabled
+                    || (self.config.chat_policy == ChatPolicy::MuteInPlay && self.game.is_some())
+                {
                     return Err(Code::PermDenied);
                 }
                 if room_only {
@@ -1455,20 +1554,40 @@ mod tests {
         let room = RoomHandle::spawn(
             "000010".into(),
             a.clone(),
-            Duration::from_secs(10),
-            Duration::from_secs(20),
-            true,
+            RoomConfig {
+                turn_sec: 10,
+                extra_sec: 20,
+                game_mode: RoomGameMode::Full,
+                clock_preset: ClockPreset::Custom,
+                is_legacy_sixteen: true,
+                is_bots_allowed: false,
+                ..RoomConfig::default_single()
+            },
             Backend::Memory,
             Some(Duration::from_millis(250)),
         );
         assert!(matches!(
-            room.request(b.clone(), Command::Join(b.clone(), false))
-                .await,
+            room.request(
+                b.clone(),
+                Command::Join {
+                    peer: b.clone(),
+                    accept_sixteen: false,
+                    password: String::new(),
+                }
+            )
+            .await,
             Err(Code::BadState)
         ));
-        room.request(b.clone(), Command::Join(b.clone(), true))
-            .await
-            .unwrap();
+        room.request(
+            b.clone(),
+            Command::Join {
+                peer: b.clone(),
+                accept_sixteen: true,
+                password: String::new(),
+            },
+        )
+        .await
+        .unwrap();
         assert!(
             rx.recv()
                 .await
@@ -1507,15 +1626,20 @@ mod tests {
         let room = RoomHandle::spawn(
             "000012".into(),
             owner.clone(),
-            Duration::from_secs(20),
-            Duration::from_secs(60),
-            false,
+            RoomConfig::default_single(),
             Backend::Memory,
             Some(Duration::from_millis(250)),
         );
-        room.request(guest.clone(), Command::Join(guest.clone(), false))
-            .await
-            .unwrap();
+        room.request(
+            guest.clone(),
+            Command::Join {
+                peer: guest.clone(),
+                accept_sixteen: false,
+                password: String::new(),
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(
             room.request(
                 guest.clone(),
@@ -1687,9 +1811,14 @@ mod tests {
         let room = RoomHandle::spawn(
             "123456".into(),
             owner.clone(),
-            Duration::from_secs(10),
-            Duration::from_secs(20),
-            false,
+            RoomConfig {
+                turn_sec: 10,
+                extra_sec: 20,
+                game_mode: RoomGameMode::Single,
+                clock_preset: ClockPreset::Custom,
+                is_legacy_sixteen: false,
+                ..RoomConfig::default_single()
+            },
             Backend::Memory,
             Some(Duration::from_millis(250)),
         );
@@ -1723,9 +1852,14 @@ mod tests {
         let room = RoomHandle::spawn(
             "000001".into(),
             old.clone(),
-            Duration::from_secs(10),
-            Duration::from_secs(20),
-            false,
+            RoomConfig {
+                turn_sec: 10,
+                extra_sec: 20,
+                game_mode: RoomGameMode::Single,
+                clock_preset: ClockPreset::Custom,
+                is_legacy_sixteen: false,
+                ..RoomConfig::default_single()
+            },
             Backend::Memory,
             Some(Duration::from_millis(250)),
         );
@@ -1757,16 +1891,28 @@ mod tests {
         let room = RoomHandle::spawn(
             "123456".into(),
             a.clone(),
-            Duration::from_secs(10),
-            Duration::from_secs(20),
-            false,
+            RoomConfig {
+                turn_sec: 10,
+                extra_sec: 20,
+                game_mode: RoomGameMode::Single,
+                clock_preset: ClockPreset::Custom,
+                is_legacy_sixteen: false,
+                ..RoomConfig::default_single()
+            },
             Backend::Memory,
             Some(Duration::from_millis(250)),
         );
         room.request(a.clone(), Command::Sit(0)).await.unwrap();
-        room.request(b.clone(), Command::Join(b.clone(), true))
-            .await
-            .unwrap();
+        room.request(
+            b.clone(),
+            Command::Join {
+                peer: b.clone(),
+                accept_sixteen: true,
+                password: String::new(),
+            },
+        )
+        .await
+        .unwrap();
         room.request(b.clone(), Command::Sit(1)).await.unwrap();
         assert!(matches!(
             room.request(a.clone(), Command::Sit(1)).await,
@@ -1813,6 +1959,7 @@ mod tests {
             result: vec![],
             ballot: vec![],
             vote_elapsed: None,
+            rules: None,
         };
         let now = Instant::now();
         let (round, _) = Round::open(&header, now).unwrap();
@@ -1823,15 +1970,21 @@ mod tests {
             members,
             names: HashMap::new(),
             offline: HashSet::new(),
+            invited: HashSet::new(),
             seats: [1, 2, 3, 4],
             ready: [true; 4],
             game: Some(round),
             practice_test: false,
             bot_level: 0,
             mode: MatchMode::Casual,
-            free: Duration::from_secs(10),
-            reserve: Duration::from_secs(20),
-            sixteen: false,
+            config: RoomConfig {
+                turn_sec: 10,
+                extra_sec: 20,
+                game_mode: RoomGameMode::Single,
+                clock_preset: ClockPreset::Custom,
+                is_legacy_sixteen: false,
+                ..RoomConfig::default_single()
+            },
             competition: None,
             between: None,
             paused: None,
@@ -1983,5 +2136,400 @@ mod tests {
         assert!(snap.claim_hints.is_empty());
         assert!(snap.discard_hints.is_empty());
         assert!(room.game.as_ref().unwrap().cached_waits(0).is_none());
+    }
+
+    #[tokio::test]
+    async fn friend_east_and_south_series_enforce_guards_winds_and_complete_on_time() {
+        for (game_mode, expected_hands) in [(RoomGameMode::East, 4u8), (RoomGameMode::South, 8u8)] {
+            let (mut room, peers, mut rxs) = memory_room_with_deal(None);
+            room.game = None;
+            room.competition = None;
+            room.between = None;
+            room.mode = MatchMode::Unknown;
+            room.config = RoomConfig {
+                clock_preset: ClockPreset::NoReserve,
+                turn_sec: 20,
+                extra_sec: 0,
+                game_mode,
+                is_legacy_sixteen: false,
+                is_bots_allowed: false,
+                ..RoomConfig::default_single()
+            };
+            let state = room.state(String::new());
+            let settings = state.settings.expect("room settings present");
+            assert_eq!(settings.clock_preset, ClockPreset::NoReserve as i32);
+            assert_eq!(settings.turn_sec, 20);
+            assert_eq!(settings.extra_sec, 0);
+            assert_eq!(settings.game_mode, game_mode as i32);
+            assert_eq!(settings.total_hands, u32::from(expected_hands));
+            assert!(!state.sixteen);
+
+            let (guest, _guest_rx, _) = Peer::new(99, "guest".into());
+            assert_eq!(
+                room.handle(
+                    guest.clone(),
+                    Command::Join {
+                        peer: guest.clone(),
+                        accept_sixteen: false,
+                        password: String::new(),
+                    }
+                )
+                .await
+                .err(),
+                Some(Code::BadState)
+            );
+            assert!(
+                room.handle(
+                    guest.clone(),
+                    Command::Join {
+                        peer: guest,
+                        accept_sixteen: true,
+                        password: String::new(),
+                    }
+                )
+                .await
+                .is_ok()
+            );
+            assert_eq!(room.admin(Some(2)).err(), Some(Code::BadState));
+            assert_eq!(
+                room.handle(peers[0].clone(), Command::BotDifficulty(1))
+                    .await
+                    .err(),
+                Some(Code::BadState)
+            );
+            assert_eq!(
+                room.handle(
+                    peers[0].clone(),
+                    Command::AddBot {
+                        seat: 0,
+                        fill_all: true,
+                        level: 0
+                    }
+                )
+                .await
+                .err(),
+                Some(Code::BadState)
+            );
+            assert_eq!(
+                room.handle(peers[0].clone(), Command::Practice(1))
+                    .await
+                    .err(),
+                Some(Code::BadAction)
+            );
+
+            for hand in 1..=expected_hands {
+                room.start(MatchMode::Friend, None).await.unwrap();
+                let (turn_id, banker_uid) = {
+                    let round = room.game.as_ref().unwrap();
+                    let deal_snap = round.game.snapshot(0, Instant::now()).unwrap();
+                    assert_eq!(deal_snap.turn_ms, 20_000);
+                    assert_eq!(deal_snap.extra_left_ms, [0; 4]);
+                    assert_eq!(deal_snap.wind, 0x41 + u32::from((hand - 1) / 4));
+                    (round.game.turn(), room.seats[0])
+                };
+                let banker_seat = room.seat(banker_uid).unwrap();
+                room.play(
+                    banker_seat,
+                    C2sAction {
+                        turn_id,
+                        r#type: ActionType::ActHu as i32,
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                )
+                .await
+                .unwrap();
+                let view = room.competition.as_ref().unwrap().view();
+                assert!(!view.ranked);
+                assert_eq!(view.hand, u32::from(hand));
+                assert_eq!(view.total_hands, u32::from(expected_hands));
+                assert_eq!(view.complete, hand == expected_hands);
+                assert_eq!(room.between.is_some(), hand < expected_hands);
+                if hand == expected_hands {
+                    assert_eq!(view.standard_twelfths.iter().sum::<u32>(), 84);
+                }
+            }
+            // Clear receiver buffers before verifying replay readiness.
+            for rx in &mut rxs {
+                while rx.try_recv().is_ok() {}
+            }
+            // After series completion, owner can start a brand-new series of the same format.
+            for s in 0..4 {
+                room.ready[s] = true;
+            }
+            room.start(MatchMode::Friend, None).await.unwrap();
+            let restarted = room.competition.as_ref().unwrap().view();
+            assert!(!restarted.ranked);
+            assert_eq!(restarted.hand, 1);
+            assert_eq!(restarted.total_hands, u32::from(expected_hands));
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_preserves_east_mode_and_zero_reserve_clock() {
+        let wall = Game::shuffled_wall(&mut rand::rng())
+            .into_iter()
+            .map(Tile::wire)
+            .collect();
+        let header = Header {
+            version: 1,
+            room: "000222".into(),
+            owner: 1,
+            seats: [1, 2, 3, 4],
+            names: Default::default(),
+            free_secs: 20,
+            reserve_secs: 0,
+            practice_test: false,
+            bot_level: 0,
+            mode: MatchMode::Friend.into(),
+            competition: Some(Competition::with_hands([1, 2, 3, 4], false, 4).unwrap()),
+            id: "c".repeat(32),
+            wall,
+            result: vec![],
+            ballot: vec![],
+            vote_elapsed: None,
+            rules: None,
+        };
+        let restored = RoomHandle::restore(Backend::Memory, header, &[], None).unwrap();
+        assert_eq!(restored.0.config.clock_preset, ClockPreset::NoReserve);
+        assert_eq!(restored.0.config.turn_sec, 20);
+        assert_eq!(restored.0.config.extra_sec, 0);
+        assert_eq!(restored.0.config.game_mode, RoomGameMode::East);
+        assert!(!restored.0.config.is_legacy_sixteen);
+        let state = restored.0.state(String::new());
+        let settings = state.settings.unwrap();
+        assert_eq!(settings.clock_preset, ClockPreset::NoReserve as i32);
+        assert_eq!(settings.game_mode, RoomGameMode::East as i32);
+        assert_eq!(settings.total_hands, 4);
+    }
+
+    #[tokio::test]
+    async fn extended_policies_watch_chat_hints_bots_password_and_friends_only() {
+        let (mut room, peers, mut rxs) = memory_room_with_deal(None);
+        let friends = std::sync::Arc::new(HashSet::from([(1i64, 50i64)]));
+        room.backend = Backend::MemoryFriends(friends);
+        room.config = RoomConfig::from_create(&C2sRoomCreate {
+            settings: Some(RoomSettings {
+                game_mode: RoomGameMode::Single.into(),
+                min_fan: Some(1),
+                hints_policy: HintsPolicy::Disabled.into(),
+                watch_policy: WatchPolicy::DelayedOnly.into(),
+                chat_policy: ChatPolicy::MuteInPlay.into(),
+                allow_bots: Some(false),
+                friends_only: true,
+                ..Default::default()
+            }),
+            password: "pw123".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(room.admin(Some(2)).err(), Some(Code::BadState));
+        assert_eq!(
+            room.handle(peers[0].clone(), Command::BotDifficulty(1))
+                .await
+                .err(),
+            Some(Code::BadState)
+        );
+        assert_eq!(
+            room.handle(peers[0].clone(), Command::Practice(1))
+                .await
+                .err(),
+            Some(Code::BadState)
+        );
+        assert_eq!(
+            room.handle(
+                peers[0].clone(),
+                Command::Chat {
+                    room_only: true,
+                    text: b"hi".to_vec(),
+                }
+            )
+            .await
+            .err(),
+            Some(Code::PermDenied)
+        );
+        room.snapshot(&peers[0], 1, true).await.unwrap();
+        let snap = rxs[0]
+            .try_recv()
+            .unwrap()
+            .decode_body::<S2cGameSnapshot>()
+            .unwrap();
+        assert!(snap.waits.is_empty());
+        assert!(snap.claim_hints.is_empty());
+        assert!(snap.discard_hints.is_empty());
+
+        let (friend, _f_rx, _) = Peer::new(50, "friend".into());
+        let (stranger, _s_rx, _) = Peer::new(60, "stranger".into());
+        assert_eq!(
+            room.handle(
+                friend.clone(),
+                Command::Join {
+                    peer: friend.clone(),
+                    accept_sixteen: false,
+                    password: "wrong".into(),
+                }
+            )
+            .await
+            .err(),
+            Some(Code::PermDenied)
+        );
+        assert_eq!(
+            room.handle(
+                stranger.clone(),
+                Command::Join {
+                    peer: stranger.clone(),
+                    accept_sixteen: false,
+                    password: "pw123".into(),
+                }
+            )
+            .await
+            .err(),
+            Some(Code::PermDenied)
+        );
+        assert_eq!(
+            room.handle(
+                friend.clone(),
+                Command::Watch {
+                    mode: WatchMode::Live,
+                    seq: 1,
+                    join: true,
+                    password: "pw123".into(),
+                }
+            )
+            .await
+            .err(),
+            Some(Code::PermDenied)
+        );
+        room.handle(
+            friend.clone(),
+            Command::Watch {
+                mode: WatchMode::Delayed,
+                seq: 1,
+                join: true,
+                password: "pw123".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        room.config.watch_policy = WatchPolicy::Disabled;
+        assert_eq!(
+            room.handle(
+                friend,
+                Command::Watch {
+                    mode: WatchMode::Delayed,
+                    seq: 2,
+                    join: false,
+                    password: String::new(),
+                }
+            )
+            .await
+            .err(),
+            Some(Code::PermDenied)
+        );
+
+        room.config.chat_policy = ChatPolicy::Disabled;
+        room.game = None;
+        assert_eq!(
+            room.handle(
+                peers[0].clone(),
+                Command::Chat {
+                    room_only: true,
+                    text: b"hi".to_vec(),
+                }
+            )
+            .await
+            .err(),
+            Some(Code::PermDenied)
+        );
+        room.handle(peers[0].clone(), Command::Invite(stranger.clone()))
+            .await
+            .unwrap();
+        room.handle(
+            stranger.clone(),
+            Command::Join {
+                peer: stranger,
+                accept_sixteen: false,
+                password: "pw123".into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn random_seats_fixed_rotation_no_flowers_and_restore_rules() {
+        let (mut room, _peers, mut rxs) = memory_room_with_deal(None);
+        room.game = None;
+        room.competition = None;
+        room.between = None;
+        room.config = RoomConfig::from_create(&C2sRoomCreate {
+            settings: Some(RoomSettings {
+                game_mode: RoomGameMode::South.into(),
+                min_fan: Some(1),
+                seat_order: SeatOrderPolicy::Random.into(),
+                seat_rotation: SeatRotationPolicy::Fixed.into(),
+                flower_policy: FlowerPolicy::NoFlowers.into(),
+                false_hu_policy: FalseHuPolicy::Forbid.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut hand1_seats = [0i64; 4];
+        for hand in 1..=8u8 {
+            room.start(MatchMode::Friend, None).await.unwrap();
+            if hand == 1 {
+                hand1_seats = room.seats;
+                let mut sorted = hand1_seats;
+                sorted.sort_unstable();
+                assert_eq!(sorted, [1, 2, 3, 4]);
+            }
+            if hand == 5 {
+                assert_eq!(room.seats, hand1_seats);
+            }
+            let round = room.game.as_ref().unwrap();
+            let snap = round.game.snapshot(0, Instant::now()).unwrap();
+            assert_eq!(snap.wall_left, 83);
+            assert!(snap.seats.iter().all(|s| s.flowers.is_empty()));
+            let turn_id = round.game.turn();
+            let banker_seat = room.seat(room.seats[0]).unwrap();
+            let _ = room
+                .play(
+                    banker_seat,
+                    C2sAction {
+                        turn_id,
+                        r#type: ActionType::ActHu as i32,
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                )
+                .await;
+            if hand == 1 {
+                let mut h = room.header("d".repeat(32), room.seats, room.competition.clone());
+                h.wall = Game::shuffled_wall_with_flowers(&mut rand::rng(), false)
+                    .into_iter()
+                    .map(Tile::wire)
+                    .collect();
+                let restored = RoomHandle::restore(Backend::Memory, h, &[], None).unwrap();
+                assert_eq!(restored.0.config, room.config);
+            }
+            let mut comp = room.competition.clone().unwrap();
+            assert!(comp.settle([0; 4]));
+            room.game = None;
+            room.competition = Some(comp.clone());
+            room.between = (!comp.complete()).then(|| {
+                (
+                    Instant::now() + Duration::from_secs(BREAK_SECS),
+                    S2cSettle::default(),
+                )
+            });
+            for rx in &mut rxs {
+                while rx.try_recv().is_ok() {}
+            }
+        }
+        assert!(room.competition.as_ref().unwrap().complete());
     }
 }

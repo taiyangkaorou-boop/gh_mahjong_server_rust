@@ -2,7 +2,10 @@
 use crate::{
     network::peer::Peer,
     proto::*,
-    room::actor::{Backend, Command, RoomHandle, RoomView, Update},
+    room::{
+        actor::{Backend, Command, RoomHandle, RoomView, Update},
+        settings::RoomConfig,
+    },
     storage::SessionGuard,
 };
 use rand::Rng;
@@ -252,9 +255,7 @@ impl Lobby {
         &self,
         dir: &Directory,
         peer: &Peer,
-        turn: u32,
-        extra: u32,
-        sixteen: bool,
+        config: RoomConfig,
     ) -> Result<(String, RoomHandle), Code> {
         if dir.rooms.len() >= self.max_rooms {
             return Err(Code::RoomFull);
@@ -266,33 +267,12 @@ impl Lobby {
                 break id;
             }
         };
-const DEFAULT_TURN_SECS: u32 = 20;
-const DEFAULT_EXTRA_SECS: u32 = 60;
-
-        let free = Duration::from_secs(
-            if turn == 0 {
-                DEFAULT_TURN_SECS
-            } else {
-                turn.clamp(3, 120)
-            }
-            .into(),
-        );
-        let reserve = Duration::from_secs(
-            if extra == 0 {
-                DEFAULT_EXTRA_SECS
-            } else {
-                extra.clamp(1, 300)
-            }
-            .into(),
-        );
         Ok((
             id.clone(),
             RoomHandle::spawn(
                 id,
                 peer.clone(),
-                free,
-                reserve,
-                sixteen,
+                config,
                 self.backend.clone(),
                 self.auto_pass,
             ),
@@ -309,13 +289,14 @@ const DEFAULT_EXTRA_SECS: u32 = 60;
         if !Self::current(&dir, p) || dir.membership.contains_key(&p.uid()) || dir.queued(p.uid()) {
             return Err(Code::BadState);
         }
+        let config = RoomConfig::from_create(&m)?;
         if practice.is_some_and(|level| level > 3)
             || m.bot_level > 3
-            || (m.sixteen && m.bot_level != 0)
+            || (!config.is_bots_allowed && (m.bot_level != 0 || practice.is_some()))
         {
             return Err(Code::BadAction);
         }
-        let (id, room) = self.new_room(&dir, p, m.turn_sec, m.extra_sec, m.sixteen)?;
+        let (id, room) = self.new_room(&dir, p, config)?;
         let command = match practice {
             Some(level) => Command::Practice(level),
             None if m.bot_level != 0 => Command::BotDifficulty(m.bot_level),
@@ -339,9 +320,28 @@ const DEFAULT_EXTRA_SECS: u32 = 60;
             dir.rooms.remove(id);
         }
     }
+    #[cfg(test)]
     pub async fn join(&self, p: &Peer, id: &str, accept_sixteen: bool) -> Result<(), Code> {
-        self.join_with(p, id, Command::Join(p.clone(), accept_sixteen))
+        self.join_with_password(p, id, accept_sixteen, String::new())
             .await
+    }
+    pub async fn join_with_password(
+        &self,
+        p: &Peer,
+        id: &str,
+        accept_sixteen: bool,
+        password: String,
+    ) -> Result<(), Code> {
+        self.join_with(
+            p,
+            id,
+            Command::Join {
+                peer: p.clone(),
+                accept_sixteen,
+                password,
+            },
+        )
+        .await
     }
     pub async fn watch(&self, p: &Peer, req: C2sWatch, seq: u32) -> Result<(), Code> {
         let id = req.room_id.trim();
@@ -350,6 +350,7 @@ const DEFAULT_EXTRA_SECS: u32 = 60;
             mode,
             seq,
             join: !id.is_empty(),
+            password: req.password,
         };
         if id.is_empty() {
             self.route(p, cmd).await
@@ -443,7 +444,8 @@ const DEFAULT_EXTRA_SECS: u32 = 60;
                 group.push(p.clone());
                 let group: [Peer; 4] = group.try_into().map_err(|_| Code::BadState)?;
                 let owner = group[0].clone();
-                let (id, room) = self.new_room(&dir, &owner, 0, 0, sixteen)?;
+                let (id, room) =
+                    self.new_room(&dir, &owner, RoomConfig::for_matchmaking(sixteen))?;
                 let ready = room.try_enqueue(owner, Command::Match(group.clone()))?;
                 for player in &group {
                     dir.membership.insert(player.uid(), id.clone());
@@ -584,7 +586,8 @@ mod tests {
             &guest,
             C2sWatch {
                 room_id: id.clone(),
-                mode: WatchMode::Delayed.into()
+                mode: WatchMode::Delayed.into(),
+                ..Default::default()
             },
             2
         ));
@@ -640,9 +643,14 @@ mod tests {
         let stale = RoomHandle::spawn(
             id.clone(),
             guest,
-            Duration::from_secs(10),
-            Duration::from_secs(20),
-            false,
+            RoomConfig {
+                turn_sec: 10,
+                extra_sec: 20,
+                game_mode: RoomGameMode::Single,
+                clock_preset: ClockPreset::Custom,
+                is_legacy_sixteen: false,
+                ..RoomConfig::default_single()
+            },
             Backend::Memory,
             Some(Duration::from_millis(250)),
         );
@@ -838,6 +846,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn room_settings_presets_custom_validation_and_game_modes_work_in_lobby() {
+        let lobby = Lobby::new(Backend::Memory, 8);
+        let mut next_uid = 1i64;
+        let last_state = |rx: &mut crate::network::peer::TestInbox| {
+            let mut found = None;
+            while let Ok(env) = rx.try_recv() {
+                if env.cmd == Cmd::S2cRoomState as i32 {
+                    found = Some(env.decode_body::<S2cRoomState>().unwrap());
+                }
+            }
+            found.expect("expected S2cRoomState")
+        };
+
+        for (preset, turn, extra, mode, hands) in [
+            (ClockPreset::Standard, 20, 60, RoomGameMode::Single, 1),
+            (ClockPreset::NoReserve, 20, 0, RoomGameMode::East, 4),
+            (ClockPreset::Fast, 5, 60, RoomGameMode::South, 8),
+            (ClockPreset::Long, 200, 200, RoomGameMode::Full, 16),
+            (ClockPreset::Custom, 5, 0, RoomGameMode::East, 4),
+        ] {
+            let (owner, mut rx, _) = Peer::new(next_uid, format!("u{next_uid}"));
+            next_uid += 1;
+            lobby.connect(owner.clone(), 1, SessionGuard::Test).await;
+            lobby
+                .create(
+                    &owner,
+                    C2sRoomCreate {
+                        settings: Some(RoomSettings {
+                            clock_preset: preset.into(),
+                            turn_sec: if preset == ClockPreset::Custom {
+                                turn
+                            } else {
+                                0
+                            },
+                            extra_sec: if preset == ClockPreset::Custom {
+                                extra
+                            } else {
+                                0
+                            },
+                            game_mode: mode.into(),
+                            total_hands: 0,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let st = last_state(&mut rx);
+            assert_eq!(st.turn_sec, turn);
+            assert_eq!(st.extra_sec, extra);
+            assert_eq!(st.sixteen, hands == 16);
+            let s = st.settings.unwrap();
+            assert_eq!(s.clock_preset, preset as i32);
+            assert_eq!(s.turn_sec, turn);
+            assert_eq!(s.extra_sec, extra);
+            assert_eq!(s.game_mode, mode as i32);
+            assert_eq!(s.total_hands, hands);
+        }
+
+        // Invalid custom settings must fail cleanly without creating rooms or memberships.
+        let (bad, _bad_rx, _) = Peer::new(next_uid, "bad".into());
+        lobby.connect(bad.clone(), 1, SessionGuard::Test).await;
+        assert_eq!(
+            lobby
+                .create(
+                    &bad,
+                    C2sRoomCreate {
+                        settings: Some(RoomSettings {
+                            clock_preset: ClockPreset::Custom.into(),
+                            turn_sec: 4,
+                            extra_sec: 0,
+                            game_mode: RoomGameMode::Single.into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await,
+            Err(Code::BadAction)
+        );
+        // East mode rejects bots at creation time.
+        assert_eq!(
+            lobby
+                .create(
+                    &bad,
+                    C2sRoomCreate {
+                        bot_level: 2,
+                        settings: Some(RoomSettings {
+                            game_mode: RoomGameMode::East.into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await,
+            Err(Code::BadAction)
+        );
+        assert!(!lobby.dir.read().await.membership.contains_key(&bad.uid()));
+        assert_eq!(lobby.overview().await.room_count, 5);
+        lobby.close().await;
+    }
+
+    #[tokio::test]
     async fn four_players_match_once_and_receive_private_deals() {
         let lobby = Lobby::new(Backend::Memory, 2);
         let mut receivers = Vec::new();
@@ -858,5 +973,95 @@ mod tests {
             assert_eq!(deals[0].seat, seat as u32);
         }
         assert_eq!(lobby.dir.read().await.rooms.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lobby_enforces_password_chat_watch_and_disallow_bots_settings() {
+        let lobby = Lobby::new(Backend::Memory, 4);
+        let (owner, mut owner_rx, _) = Peer::new(1, "owner".into());
+        let (guest, _guest_rx, _) = Peer::new(2, "guest".into());
+        lobby.connect(owner.clone(), 1, SessionGuard::Test).await;
+        lobby.connect(guest.clone(), 1, SessionGuard::Test).await;
+
+        assert_eq!(
+            lobby
+                .create(
+                    &owner,
+                    C2sRoomCreate {
+                        bot_level: 2,
+                        settings: Some(RoomSettings {
+                            allow_bots: Some(false),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    None
+                )
+                .await,
+            Err(Code::BadAction)
+        );
+
+        lobby
+            .create(
+                &owner,
+                C2sRoomCreate {
+                    settings: Some(RoomSettings {
+                        watch_policy: WatchPolicy::Disabled.into(),
+                        chat_policy: ChatPolicy::Disabled.into(),
+                        allow_bots: Some(false),
+                        ..Default::default()
+                    }),
+                    password: "secret".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let mut room_id = String::new();
+        while let Ok(env) = owner_rx.try_recv() {
+            if env.cmd == Cmd::S2cRoomState as i32 {
+                let st = env.decode_body::<S2cRoomState>().unwrap();
+                room_id = st.room_id;
+                assert!(st.settings.unwrap().has_password);
+            }
+        }
+        assert_eq!(
+            lobby
+                .chat(
+                    &owner,
+                    C2sChat {
+                        text: b"hi".to_vec(),
+                        room_only: true
+                    }
+                )
+                .await,
+            Err(Code::PermDenied)
+        );
+        assert_eq!(
+            lobby
+                .join_with_password(&guest, &room_id, false, "wrong".into())
+                .await,
+            Err(Code::PermDenied)
+        );
+        assert_eq!(
+            lobby
+                .watch(
+                    &guest,
+                    C2sWatch {
+                        mode: WatchMode::Delayed.into(),
+                        room_id: room_id.clone(),
+                        password: "secret".into(),
+                    },
+                    2
+                )
+                .await,
+            Err(Code::PermDenied)
+        );
+        lobby
+            .join_with_password(&guest, &room_id, false, "secret".into())
+            .await
+            .unwrap();
+        lobby.close().await;
     }
 }

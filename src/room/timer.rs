@@ -54,4 +54,18 @@ mod tests {
         assert_eq!(clock.deadline(2), t + s(85));
         assert_eq!(clock.deadline(1), t + s(101));
     }
+
+    #[test]
+    fn zero_reserve_clock_never_underflows_and_restarts_cleanly() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut clock = DecisionClock::new(t, s(20), Duration::ZERO);
+        assert_eq!(clock.free_ms(), 20_000);
+        assert_eq!(clock.reserve_ms(), [0; 4]);
+        assert_eq!(clock.deadline(0), t + s(20));
+        clock.consume(0, t + s(35));
+        assert_eq!(clock.reserve_ms(), [0; 4]);
+        clock.restart(t + s(40));
+        assert_eq!(clock.deadline(0), t + s(60));
+    }
 }

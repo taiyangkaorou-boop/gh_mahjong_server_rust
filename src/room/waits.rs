@@ -60,6 +60,7 @@ pub(super) struct WaitBatch {
     melds: Vec<Meld>,
     seat: u8,
     prevailing: u8,
+    min_fan: u32,
     public: [u8; 256],
     known: [u8; 256],
     entries: Vec<(u32, Vec<Tile>, Vec<Tile>)>,
@@ -72,7 +73,15 @@ impl WaitBatch {
 }
 
 /// 仅执行轻量初筛与未见张过滤；非听牌局面直接返回空批次，无需切换阻塞线程。
+#[cfg(test)]
 pub(super) fn collect_candidates(view: &S2cGameSnapshot) -> Result<WaitBatch, RuleError> {
+    collect_candidates_with_min_fan(view, super::settings::DEFAULT_MIN_FAN)
+}
+
+pub(super) fn collect_candidates_with_min_fan(
+    view: &S2cGameSnapshot,
+    min_fan: u32,
+) -> Result<WaitBatch, RuleError> {
     let (hand, melds) = own_hand(view)?;
     let mut public = [0u8; 256];
     let mut known = [0u8; 256];
@@ -157,6 +166,7 @@ pub(super) fn collect_candidates(view: &S2cGameSnapshot) -> Result<WaitBatch, Ru
         melds,
         seat,
         prevailing,
+        min_fan,
         public,
         known,
         entries,
@@ -168,6 +178,7 @@ fn score_wait_entries(
     melds: &[Meld],
     seat: u8,
     prevailing: u8,
+    min_fan: u32,
     public: &[u8; 256],
     known: &[u8; 256],
     entries: Vec<(u32, Vec<Tile>, Vec<Tile>)>,
@@ -198,11 +209,11 @@ fn score_wait_entries(
             ctx.self_draw = false;
             let discard_score = ctx.score(win)?;
             let discard_fan = discard_score.non_flower_fan();
-            let discard_win = discard_score.can_win();
+            let discard_win = discard_score.can_win_with_min_fan(min_fan);
             ctx.self_draw = true;
             let self_draw_score = ctx.score(win)?;
             let self_draw_fan = self_draw_score.non_flower_fan();
-            let self_draw = self_draw_score.can_win();
+            let self_draw = self_draw_score.can_win_with_min_fan(min_fan);
             if include_below_min || self_draw || discard_win {
                 out.push(WaitHint {
                     discard,
@@ -219,12 +230,13 @@ fn score_wait_entries(
     Ok(out)
 }
 
-/// 对候选听口做完整的八番起和算番验证（仅返回达标听口，供 bot 与既有接口复用）。
+/// 对候选听口做完整的起和番算番验证（仅返回达标听口，供 bot 与既有接口复用）。
 pub(super) fn score_candidates(batch: WaitBatch) -> Result<Vec<WaitHint>, RuleError> {
     score_wait_entries(
         &batch.melds,
         batch.seat,
         batch.prevailing,
+        batch.min_fan,
         &batch.public,
         &batch.known,
         batch.entries,
@@ -420,6 +432,7 @@ struct OneShantenBatch {
     melds: Vec<Meld>,
     seat: u8,
     prevailing: u8,
+    min_fan: u32,
     public: [u8; 256],
     known: [u8; 256],
     targets: Vec<(u32, [u8; 34])>,
@@ -497,8 +510,16 @@ fn collect_entries_for_state(
 }
 
 /// 收集非排位房间的当前听口与合法吃/碰/杠模拟听口候选。
+#[cfg(test)]
 pub(super) fn collect_advice(view: &S2cGameSnapshot) -> Result<AdviceBatch, RuleError> {
-    let waits = collect_candidates(view)?;
+    collect_advice_with_min_fan(view, super::settings::DEFAULT_MIN_FAN)
+}
+
+pub(super) fn collect_advice_with_min_fan(
+    view: &S2cGameSnapshot,
+    min_fan: u32,
+) -> Result<AdviceBatch, RuleError> {
+    let waits = collect_candidates_with_min_fan(view, min_fan)?;
     let (hand, base_melds) = own_hand(view)?;
     let seat = view.seat as u8;
     let prevailing = (view.wind - 0x41) as u8;
@@ -610,6 +631,7 @@ pub(super) fn collect_advice(view: &S2cGameSnapshot) -> Result<AdviceBatch, Rule
                     melds,
                     seat,
                     prevailing,
+                    min_fan,
                     public,
                     known,
                     entries,
@@ -671,6 +693,7 @@ pub(super) fn collect_advice(view: &S2cGameSnapshot) -> Result<AdviceBatch, Rule
                 melds: base_melds,
                 seat,
                 prevailing,
+                min_fan,
                 public: waits.public,
                 known: waits.known,
                 targets,
@@ -756,11 +779,11 @@ fn eval_one_shanten_targets(os: OneShantenBatch) -> Result<Vec<DiscardHint>, Rul
                         ctx.self_draw = false;
                         let ds = ctx.score(win)?;
                         let df = ds.non_flower_fan();
-                        let dw = ds.can_win();
+                        let dw = ds.can_win_with_min_fan(os.min_fan);
                         ctx.self_draw = true;
                         let ss = ctx.score(win)?;
                         let sf = ss.non_flower_fan();
-                        let sw = ss.can_win();
+                        let sw = ss.can_win_with_min_fan(os.min_fan);
                         top_fan = top_fan.max(df).max(sf);
                         if dw || sw {
                             ok8 = true;
@@ -803,6 +826,7 @@ pub(super) fn score_advice(batch: AdviceBatch) -> Result<AdviceResult, RuleError
         &batch.waits.melds,
         batch.waits.seat,
         batch.waits.prevailing,
+        batch.waits.min_fan,
         &batch.waits.public,
         &batch.waits.known,
         batch.waits.entries,
@@ -814,6 +838,7 @@ pub(super) fn score_advice(batch: AdviceBatch) -> Result<AdviceResult, RuleError
             &claim.waits.melds,
             claim.waits.seat,
             claim.waits.prevailing,
+            claim.waits.min_fan,
             &claim.waits.public,
             &claim.waits.known,
             claim.waits.entries,
@@ -833,9 +858,18 @@ pub(super) fn score_advice(batch: AdviceBatch) -> Result<AdviceResult, RuleError
     Ok((wait_hints, claim_hints, discard_hints))
 }
 
+/// 只报告常规条件下达到指定起和门槛的摸、和方式；海底、杠上等由实际窗口裁定。
+pub(super) fn hints_with_min_fan(
+    view: &S2cGameSnapshot,
+    min_fan: u32,
+) -> Result<Vec<WaitHint>, RuleError> {
+    score_candidates(collect_candidates_with_min_fan(view, min_fan)?)
+}
+
 /// 只报告常规条件下达到起和门槛的摸、和方式；海底、杠上等由实际窗口裁定。
+#[cfg(test)]
 pub(super) fn hints(view: &S2cGameSnapshot) -> Result<Vec<WaitHint>, RuleError> {
-    score_candidates(collect_candidates(view)?)
+    hints_with_min_fan(view, super::settings::DEFAULT_MIN_FAN)
 }
 
 #[cfg(test)]
@@ -1005,5 +1039,16 @@ mod tests {
         assert!(top.ukeire > 0);
         assert!(top.qualifying_ukeire > 0);
         assert!(top.max_fan >= 8);
+    }
+
+    #[test]
+    fn hints_respect_custom_min_fan_threshold() {
+        let mut cheap = ready();
+        cheap.hand = vec![
+            0x11, 0x12, 0x13, 0x24, 0x25, 0x26, 0x36, 0x37, 0x38, 0x17, 0x18, 0x19, 0x42,
+        ];
+        assert!(hints(&cheap).unwrap().is_empty());
+        let low = hints_with_min_fan(&cheap, 1).unwrap();
+        assert!(low.iter().any(|w| w.tile == 0x42 && w.self_draw));
     }
 }

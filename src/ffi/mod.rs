@@ -87,9 +87,39 @@ impl Score {
             .max(0) as u32
     }
 
-    /// 花牌计入支付总番，起和门槛只计非花番。
+    /// 花牌计入支付总番，起和门槛只计非花番；`min_fan == 0` 时仍要求已成合法和型（非花番大于 0）。
+    ///
+    /// ```
+    /// use gh_mahjong_server_rust::{ffi::Score, proto::FanItem};
+    ///
+    /// let score = Score {
+    ///     total: 10,
+    ///     fans: vec![
+    ///         FanItem { id: 60, score: 2 },
+    ///         FanItem { id: 81, score: 1 },
+    ///         FanItem { id: 81, score: 1 },
+    ///         FanItem { id: 81, score: 1 },
+    ///         FanItem { id: 81, score: 1 },
+    ///         FanItem { id: 81, score: 1 },
+    ///         FanItem { id: 81, score: 1 },
+    ///         FanItem { id: 81, score: 1 },
+    ///         FanItem { id: 81, score: 1 },
+    ///     ],
+    /// };
+    /// assert_eq!(score.non_flower_fan(), 2);
+    /// assert!(!score.can_win());
+    /// assert!(score.can_win_with_min_fan(0));
+    /// assert!(score.can_win_with_min_fan(2));
+    /// assert!(!score.can_win_with_min_fan(4));
+    /// ```
+    pub fn can_win_with_min_fan(&self, min_fan: u32) -> bool {
+        let non_flower = self.non_flower_fan();
+        non_flower > 0 && non_flower >= min_fan
+    }
+
+    /// 花牌计入支付总番，标准国标起和门槛只计非花番（>= 8）。
     pub fn can_win(&self) -> bool {
-        self.non_flower_fan() >= 8
+        self.can_win_with_min_fan(8)
     }
 }
 
@@ -283,6 +313,34 @@ mod tests {
         let result = context(&hand, &melds).score(tile(21)).unwrap();
         assert_eq!(result.total, 18);
         assert!(result.can_win());
+        assert!(result.can_win_with_min_fan(16));
+        assert!(!result.can_win_with_min_fan(24));
+    }
+    #[test]
+    fn custom_min_fan_ignores_flowers_and_rejects_non_winning_hands() {
+        let non_winning = Score::default();
+        assert!(!non_winning.can_win_with_min_fan(0));
+
+        let flowers_only = Score {
+            total: 8,
+            fans: vec![FanItem { id: 81, score: 1 }; 8],
+        };
+        assert_eq!(flowers_only.non_flower_fan(), 0);
+        assert!(!flowers_only.can_win_with_min_fan(0));
+
+        let low = Score {
+            total: 10,
+            fans: [
+                vec![FanItem { id: 60, score: 2 }],
+                vec![FanItem { id: 81, score: 1 }; 8],
+            ]
+            .concat(),
+        };
+        assert!(low.can_win_with_min_fan(0));
+        assert!(low.can_win_with_min_fan(1));
+        assert!(low.can_win_with_min_fan(2));
+        assert!(!low.can_win_with_min_fan(4));
+        assert!(!low.can_win());
     }
     #[test]
     fn reproduces_332_fan_and_eight_flowers() {

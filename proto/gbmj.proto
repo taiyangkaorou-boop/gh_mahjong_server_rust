@@ -119,13 +119,109 @@ message C2SRoomAddBot {
   uint32 bot_level = 3;
 }
 
+// 好友房建房等待时间预设（单次免费思考秒数 + 整局储备秒数）。
+enum ClockPreset {
+  CLOCK_PRESET_UNSPECIFIED = 0; // 未指定（兼容旧客户端：回退到 turn_sec/extra_sec，缺省 20+60）
+  CLOCK_PRESET_STANDARD = 1;    // 20+60（默认）
+  CLOCK_PRESET_NO_RESERVE = 2;  // 20+0
+  CLOCK_PRESET_FAST = 3;        // 5+60
+  CLOCK_PRESET_LONG = 4;        // 200+200
+  CLOCK_PRESET_CUSTOM = 5;      // 自定义：单次思考 >= 5 秒，整局储备 >= 0 秒
+}
+
+// 好友房游戏模式（对应总盘数）。
+enum RoomGameMode {
+  ROOM_GAME_MODE_UNSPECIFIED = 0; // 未指定（兼容旧客户端：回退到 sixteen 字段）
+  ROOM_GAME_MODE_SINGLE = 1;      // 单局（1 盘）
+  ROOM_GAME_MODE_EAST = 2;        // 东风战（4 盘）
+  ROOM_GAME_MODE_SOUTH = 3;       // 半庄战（8 盘）
+  ROOM_GAME_MODE_FULL = 4;        // 全庄战（16 盘）
+}
+
+// 听牌与起和番辅助提示开关。
+enum HintsPolicy {
+  HINTS_POLICY_UNSPECIFIED = 0; // 默认开启（排位强制关闭）
+  HINTS_POLICY_ENABLED = 1;
+  HINTS_POLICY_DISABLED = 2;
+}
+
+// 观战权限与延迟策略。
+enum WatchPolicy {
+  WATCH_POLICY_UNSPECIFIED = 0;  // 默认允许实时观战（排位强制仅延迟）
+  WATCH_POLICY_ALLOW_LIVE = 1;
+  WATCH_POLICY_DELAYED_ONLY = 2;
+  WATCH_POLICY_DISABLED = 3;
+}
+
+// 开局座次顺序。
+enum SeatOrderPolicy {
+  SEAT_ORDER_POLICY_UNSPECIFIED = 0; // 默认手动入座
+  SEAT_ORDER_POLICY_MANUAL = 1;
+  SEAT_ORDER_POLICY_RANDOM = 2;
+}
+
+// 多盘换座规则。
+enum SeatRotationPolicy {
+  SEAT_ROTATION_POLICY_UNSPECIFIED = 0; // 默认 WMO 附件四每圈换座
+  SEAT_ROTATION_POLICY_WMO = 1;
+  SEAT_ROTATION_POLICY_FIXED = 2;
+}
+
+// 房内聊天策略。
+enum ChatPolicy {
+  CHAT_POLICY_UNSPECIFIED = 0;  // 默认允许
+  CHAT_POLICY_ALLOW = 1;
+  CHAT_POLICY_MUTE_IN_PLAY = 2;
+  CHAT_POLICY_DISABLED = 3;
+}
+
+// 花牌开关。
+enum FlowerPolicy {
+  FLOWER_POLICY_UNSPECIFIED = 0;    // 默认带花牌（144 张）
+  FLOWER_POLICY_WITH_FLOWERS = 1;
+  FLOWER_POLICY_NO_FLOWERS = 2;
+}
+
+// 错和规则。
+enum FalseHuPolicy {
+  FALSE_HU_POLICY_UNSPECIFIED = 0; // 默认标准错和罚分（-30 / +10x3）
+  FALSE_HU_POLICY_PENALTY = 1;
+  FALSE_HU_POLICY_FORBID = 2;
+}
+
+// 好友房局内设置（同时用于建房请求与房间状态广播，便于后续扩展更多国标规则项）。
+message RoomSettings {
+  ClockPreset clock_preset = 1;
+  uint32 turn_sec = 2;                   // 单次免费决策秒数（>= 5）
+  uint32 extra_sec = 3;                  // 局内储备秒数（>= 0）
+  RoomGameMode game_mode = 4;            // 游戏模式（单局/东风战/半庄战/全庄战）
+  uint32 total_hands = 5;                // 对应总盘数（1/4/8/16）
+  optional uint32 min_fan = 6;           // 起和番门槛（0..=88，缺省 8；0 表示任意合法和型即可和）
+  HintsPolicy hints_policy = 7;          // 听牌与起和番辅助提示开关（默认开启，排位强制关闭）
+  WatchPolicy watch_policy = 8;          // 观战权限与延迟策略（默认允许实时，排位强制仅延迟）
+  SeatOrderPolicy seat_order = 9;        // 开局座次顺序（默认手动，可选随机打乱）
+  SeatRotationPolicy seat_rotation = 10; // 多盘换座规则（默认 WMO 附件四每圈换座，可选固定座次轮庄）
+  ChatPolicy chat_policy = 11;           // 房内聊天策略（默认允许，可选行牌中禁言或全程禁言）
+  FlowerPolicy flower_policy = 12;       // 花牌开关（默认 144 张带花，可选 136 张无花）
+  FalseHuPolicy false_hu_policy = 13;    // 错和规则（默认标准罚分，可选禁止误报错和）
+  optional bool allow_bots = 14;         // 单局是否允许添加电脑（缺省单局 true，多盘固定 false）
+  bool friends_only = 15;                // 是否仅允许房主好友加入/观战（默认 false）
+  bool has_password = 16;                // 只读展示：是否设置了进房密码（明文密码不回传）
+}
+
 message C2SRoomCreate {
   uint32 turn_sec = 1;  // 每回合免费决策秒数，0=服务器默认 20
   uint32 extra_sec = 2; // 每人整局储备秒数，0=服务器默认 60
   bool sixteen = 3; // 旧客户端省略时仍为单盘
   uint32 bot_level = 4; // 1 简单、2 普通、3 困难。0 沿用自动配置
+  RoomSettings settings = 5; // 好友房局内设置（可选，优先于旧字段）
+  string password = 6; // 可选进房密码（1..=32 字节且不能全空白）
 }
-message C2SRoomJoin { string room_id = 1; bool accept_sixteen = 2; }
+message C2SRoomJoin {
+  string room_id = 1;
+  bool accept_sixteen = 2; // 表示客户端支持多盘系列赛（4/8/16 盘）
+  string password = 3;     // 可选进房密码
+}
 message C2SRoomSit { uint32 seat = 1; }
 message C2SRoomKick { int64 uid = 1; }
 message C2SRoomInvite { int64 uid = 1; }
@@ -224,7 +320,7 @@ enum WatchMode {
   WATCH_MODE_DELAYED = 2;
 }
 // 已入房的旁观者可省略 room_id；带房号时申请加入观战，排位只接受延迟模式。
-message C2SWatch { WatchMode mode = 1; string room_id = 2; }
+message C2SWatch { WatchMode mode = 1; string room_id = 2; string password = 3; }
 message S2CWatchState { WatchMode mode = 1; uint32 delay_ms = 2; string room_id = 3; }
 // 观战协议只含公开牌面，不能承载本人手牌、听口、合法动作或结算手牌。
 message PublicBoard {
@@ -308,6 +404,7 @@ message S2CRoomState {
   uint32 recovery_ms = 12;
   uint32 bot_level = 13;
   S2CDissolveState dissolve = 14;
+  RoomSettings settings = 15;
 }
 
 message C2SAction {

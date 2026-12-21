@@ -4,6 +4,7 @@ mod bot;
 pub(crate) mod competition;
 mod priority;
 pub(crate) mod round;
+pub mod settings;
 pub mod state_machine;
 mod timer;
 mod waits;

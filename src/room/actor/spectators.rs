@@ -133,7 +133,9 @@ impl Audience {
 impl Room {
     pub(super) fn restrict_live(&self, uid: i64) -> bool {
         self.audience.delayed(uid)
-            || (self.seat(uid).is_err() && self.competition.as_ref().is_some_and(|c| c.ranked))
+            || (self.seat(uid).is_err()
+                && (self.competition.as_ref().is_some_and(|c| c.ranked)
+                    || (self.locked() && self.config.watch_policy == WatchPolicy::DelayedOnly)))
     }
     pub(super) fn can_add_member(&self, uid: i64) -> bool {
         if self.members.contains_key(&uid) || self.seat(uid).is_ok() || self.owner == uid {
@@ -153,7 +155,10 @@ impl Room {
     pub(super) fn watch(&mut self, peer: Peer, mode: WatchMode, seq: u32) -> Result<(), Code> {
         let uid = peer.uid();
         if self.seat(uid).is_ok()
-            || (mode == WatchMode::Live && self.competition.as_ref().is_some_and(|c| c.ranked))
+            || (mode != WatchMode::Off && self.config.watch_policy == WatchPolicy::Disabled)
+            || (mode == WatchMode::Live
+                && (self.config.watch_policy == WatchPolicy::DelayedOnly
+                    || self.competition.as_ref().is_some_and(|c| c.ranked)))
         {
             return Err(Code::PermDenied);
         }
@@ -252,6 +257,7 @@ mod tests {
             result: vec![],
             ballot: vec![],
             vote_elapsed: None,
+            rules: None,
         };
         let room = RoomHandle::restore(Backend::Memory, header, &[], None)
             .unwrap()
@@ -266,6 +272,7 @@ mod tests {
                         mode: WatchMode::Delayed,
                         seq: 5,
                         join: true,
+                        password: String::new(),
                     },
                 )
                 .await;

@@ -55,10 +55,43 @@ pub struct SeatFrame {
     pub(super) replay_tile: Option<Tile>,
 }
 
+/// 标准带花牌墙总张数（136 张普通牌 + 8 张花牌）。
+pub const WALL_TILES_WITH_FLOWERS: usize = 144;
+/// 无花牌模式牌墙总张数（136 张普通牌）。
+pub const WALL_TILES_NO_FLOWERS: usize = 136;
+
+/// 影响单局牌理与判定行为的可配置规则子集。
+///
+/// ```
+/// use gh_mahjong_server_rust::room::state_machine::GameRules;
+///
+/// let rules = GameRules::default();
+/// assert_eq!(rules.min_fan, 8);
+/// assert!(rules.has_flowers);
+/// assert!(rules.is_false_hu_allowed);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameRules {
+    pub min_fan: u32,
+    pub has_flowers: bool,
+    pub is_false_hu_allowed: bool,
+}
+
+impl Default for GameRules {
+    fn default() -> Self {
+        Self {
+            min_fan: super::settings::DEFAULT_MIN_FAN,
+            has_flowers: true,
+            is_false_hu_allowed: true,
+        }
+    }
+}
+
 /// 单盘状态机，座位按当前门风排列，零号为本盘庄家。
 #[derive(Clone)]
 pub struct Game {
     prevailing: u8,
+    rules: GameRules,
     players: [Player; 4],
     wall: VecDeque<Tile>,
     phase: Phase,
@@ -92,10 +125,26 @@ fn remove(hand: &mut Vec<Tile>, tile: Tile) -> Result<(), GameError> {
 }
 
 impl Game {
-    /// 洗 136 张常规牌和 8 张花牌。测试可传入固定种子的随机源。
-    pub fn shuffled_wall(rng: &mut impl Rng) -> Vec<Tile> {
-        let mut wall = Vec::with_capacity(144);
-        for tile in (1..=42).filter_map(|id| Tile::from_id(id).ok()) {
+    /// 洗 136 张常规牌，并按 `has_flowers` 决定是否加入 8 张花牌。
+    ///
+    /// ```
+    /// use gh_mahjong_server_rust::room::state_machine::{Game, WALL_TILES_NO_FLOWERS, WALL_TILES_WITH_FLOWERS};
+    ///
+    /// let mut rng = rand::rng();
+    /// assert_eq!(Game::shuffled_wall_with_flowers(&mut rng, true).len(), WALL_TILES_WITH_FLOWERS);
+    /// let no_flowers = Game::shuffled_wall_with_flowers(&mut rng, false);
+    /// assert_eq!(no_flowers.len(), WALL_TILES_NO_FLOWERS);
+    /// assert!(no_flowers.iter().all(|t| !t.is_flower()));
+    /// ```
+    pub fn shuffled_wall_with_flowers(rng: &mut impl Rng, has_flowers: bool) -> Vec<Tile> {
+        let cap = if has_flowers {
+            WALL_TILES_WITH_FLOWERS
+        } else {
+            WALL_TILES_NO_FLOWERS
+        };
+        let max_id = if has_flowers { 42 } else { 34 };
+        let mut wall = Vec::with_capacity(cap);
+        for tile in (1..=max_id).filter_map(|id| Tile::from_id(id).ok()) {
             wall.extend(std::iter::repeat_n(
                 tile,
                 if tile.is_flower() { 1 } else { 4 },
@@ -105,6 +154,11 @@ impl Game {
         wall
     }
 
+    /// 洗 136 张常规牌和 8 张花牌。测试可传入固定种子的随机源。
+    pub fn shuffled_wall(rng: &mut impl Rng) -> Vec<Tile> {
+        Self::shuffled_wall_with_flowers(rng, true)
+    }
+
     /// 从完整牌墙发牌，牌头正常摸牌、牌尾补花或补杠。
     pub fn deal(
         wall: Vec<Tile>,
@@ -112,10 +166,11 @@ impl Game {
         free: Duration,
         reserve: Duration,
     ) -> Result<(Self, Vec<SeatFrame>), GameError> {
-        Self::deal_round(wall, now, free, reserve, 1)
+        Self::deal_with_rules(wall, now, free, reserve, 1, GameRules::default())
     }
 
     /// 各盘按当前门风排序，东家固定为 0，圈风独立参与算番。
+    #[cfg(test)]
     pub(super) fn deal_round(
         wall: Vec<Tile>,
         now: Instant,
@@ -123,7 +178,43 @@ impl Game {
         reserve: Duration,
         hand: u8,
     ) -> Result<(Self, Vec<SeatFrame>), GameError> {
-        if !(1..=super::competition::HANDS).contains(&hand) {
+        Self::deal_with_rules(wall, now, free, reserve, hand, GameRules::default())
+    }
+
+    /// 使用指定单局规则发牌（支持自定义起和番、无花牌 136 张牌墙与禁止错和）。
+    ///
+    /// ```
+    /// use gh_mahjong_server_rust::room::state_machine::{Game, GameRules};
+    /// use std::time::{Duration, Instant};
+    ///
+    /// let rules = GameRules {
+    ///     min_fan: 4,
+    ///     has_flowers: false,
+    ///     is_false_hu_allowed: false,
+    /// };
+    /// let wall = Game::shuffled_wall_with_flowers(&mut rand::rng(), false);
+    /// let (game, _frames) = Game::deal_with_rules(
+    ///     wall,
+    ///     Instant::now(),
+    ///     Duration::from_secs(20),
+    ///     Duration::from_secs(60),
+    ///     1,
+    ///     rules,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(game.turn(), 1);
+    /// ```
+    pub fn deal_with_rules(
+        wall: Vec<Tile>,
+        now: Instant,
+        free: Duration,
+        reserve: Duration,
+        hand: u8,
+        rules: GameRules,
+    ) -> Result<(Self, Vec<SeatFrame>), GameError> {
+        if !(1..=super::competition::HANDS).contains(&hand)
+            || rules.min_fan > super::settings::MAX_MIN_FAN
+        {
             return Err(GameError::BadAction);
         }
         let prevailing = (hand - 1) / 4;
@@ -134,11 +225,19 @@ impl Game {
         {
             return Err(GameError::BadAction);
         }
+        let expected_len = if rules.has_flowers {
+            WALL_TILES_WITH_FLOWERS
+        } else {
+            WALL_TILES_NO_FLOWERS
+        };
         let mut copies = [0u8; 42];
-        if wall.len() != 144 {
+        if wall.len() != expected_len {
             return Err(GameError::BadAction);
         }
         for tile in &wall {
+            if !rules.has_flowers && tile.is_flower() {
+                return Err(GameError::BadAction);
+            }
             let n = &mut copies[usize::from(tile.id() - 1)];
             *n += 1;
             if *n > if tile.is_flower() { 1 } else { 4 } {
@@ -147,6 +246,7 @@ impl Game {
         }
         let mut game = Self {
             prevailing,
+            rules,
             players: Default::default(),
             wall: wall.into(),
             phase: Phase::SelfAct,
@@ -256,7 +356,7 @@ impl Game {
                 return Ok(true);
             }
         }
-        Ok(self.count_fan(seat)?.can_win())
+        Ok(self.count_fan(seat)?.can_win_with_min_fan(self.rules.min_fan))
     }
     /// 收集当前窗口中所有仅能选择“过”的待响应座位。
     pub(super) fn unplayable_responders(&self) -> Result<Vec<usize>, GameError> {
@@ -424,7 +524,7 @@ impl Game {
                 });
             }
         }
-        if include_hu && self.count_fan(seat)?.can_win() {
+        if include_hu && self.count_fan(seat)?.can_win_with_min_fan(self.rules.min_fan) {
             actions.push(self.action(ActHu, None, None));
         }
         Ok(actions)
@@ -567,6 +667,12 @@ impl Game {
             }
         }
         if kind == ActPass && self.phase == Phase::SelfAct {
+            return Err(GameError::BadAction);
+        }
+        if kind == ActHu
+            && !self.rules.is_false_hu_allowed
+            && !self.count_fan(seat)?.can_win_with_min_fan(self.rules.min_fan)
+        {
             return Err(GameError::BadAction);
         }
         // 尚有其他玩家未响应时只登记本次响应，牌墙与四家手牌无需复制。
@@ -748,7 +854,7 @@ impl Game {
     }
     fn finish_hu(&mut self, seat: usize, out: &mut Vec<SeatFrame>) -> Result<(), GameError> {
         let score = self.count_fan(seat)?;
-        let (winner, kind, discarder, scores) = if !score.can_win() {
+        let (winner, kind, discarder, scores) = if !score.can_win_with_min_fan(self.rules.min_fan) {
             let mut scores = vec![10; 4];
             scores[seat] = -30;
             (0, 4, self.current, scores)

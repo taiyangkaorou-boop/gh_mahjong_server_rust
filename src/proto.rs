@@ -49,6 +49,7 @@ mod tests {
             C2sRoomJoin {
                 room_id: "001234".into(),
                 accept_sixteen: true,
+                ..Default::default()
             },
         );
         official_wire(
@@ -172,5 +173,76 @@ mod tests {
         let env = Envelope::decode([16, 119, 40, 42].as_slice()).unwrap();
         assert_eq!(env.cmd, 119);
         assert!(Cmd::try_from(env.cmd).is_err());
+    }
+
+    #[test]
+    fn room_settings_round_trip_and_keep_legacy_create_wire_unchanged() {
+        let legacy = C2sRoomCreate {
+            turn_sec: 20,
+            extra_sec: 60,
+            sixteen: true,
+            ..Default::default()
+        };
+        let encoded_legacy = legacy.encode_to_vec();
+        let decoded_legacy = C2sRoomCreate::decode(encoded_legacy.as_slice()).unwrap();
+        assert_eq!(decoded_legacy.settings, None);
+        assert_eq!(decoded_legacy, legacy);
+
+        let settings = RoomSettings {
+            clock_preset: ClockPreset::Long.into(),
+            turn_sec: 200,
+            extra_sec: 200,
+            game_mode: RoomGameMode::South.into(),
+            total_hands: 8,
+            min_fan: Some(4),
+            hints_policy: HintsPolicy::Disabled.into(),
+            watch_policy: WatchPolicy::DelayedOnly.into(),
+            seat_order: SeatOrderPolicy::Random.into(),
+            seat_rotation: SeatRotationPolicy::Fixed.into(),
+            chat_policy: ChatPolicy::MuteInPlay.into(),
+            flower_policy: FlowerPolicy::NoFlowers.into(),
+            false_hu_policy: FalseHuPolicy::Forbid.into(),
+            allow_bots: Some(false),
+            friends_only: true,
+            has_password: true,
+        };
+        let create = C2sRoomCreate {
+            settings: Some(settings),
+            password: "pw".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            C2sRoomCreate::decode(create.encode_to_vec().as_slice()).unwrap(),
+            create
+        );
+        let join = C2sRoomJoin {
+            room_id: "001234".into(),
+            accept_sixteen: true,
+            password: "pw".into(),
+        };
+        assert_eq!(
+            C2sRoomJoin::decode(join.encode_to_vec().as_slice()).unwrap(),
+            join
+        );
+        let watch = C2sWatch {
+            mode: WatchMode::Delayed.into(),
+            room_id: "001234".into(),
+            password: "pw".into(),
+        };
+        assert_eq!(
+            C2sWatch::decode(watch.encode_to_vec().as_slice()).unwrap(),
+            watch
+        );
+        let state = S2cRoomState {
+            room_id: "001234".into(),
+            turn_sec: 200,
+            extra_sec: 200,
+            settings: Some(settings),
+            ..Default::default()
+        };
+        assert_eq!(
+            S2cRoomState::decode(state.encode_to_vec().as_slice()).unwrap(),
+            state
+        );
     }
 }

@@ -18,6 +18,9 @@ pub(crate) struct Competition {
     // 零代表原版固定十六盘，保留旧存档和原客户端的编码。
     #[serde(default, skip_serializing_if = "is_legacy")]
     requested_hands: u8,
+    // 好友多盘房间可选固定座次轮庄（不按 WMO 附件四每圈换座）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fixed_seats: bool,
     totals: [i32; 4],
     pub settled: bool,
 }
@@ -34,20 +37,43 @@ impl Competition {
             players,
             hand: 1,
             requested_hands: 0,
+            fixed_seats: false,
             totals: [0; 4],
             settled: false,
         }
     }
 
-    pub fn ranked(players: [i64; 4], hands: u8) -> Option<Self> {
-        if !matches!(hands, 4 | 8 | 16) {
+    pub fn with_options(
+        players: [i64; 4],
+        ranked: bool,
+        hands: u8,
+        is_fixed_seats: bool,
+    ) -> Option<Self> {
+        if !matches!(hands, 4 | 8 | 16) || (ranked && is_fixed_seats) {
             return None;
         }
         let c = Self {
             requested_hands: hands,
-            ..Self::new(players, true)
+            fixed_seats: is_fixed_seats,
+            ..Self::new(players, ranked)
         };
         c.valid_progress().then_some(c)
+    }
+
+    pub fn with_hands(players: [i64; 4], ranked: bool, hands: u8) -> Option<Self> {
+        Self::with_options(players, ranked, hands, false)
+    }
+
+    pub fn is_fixed_seats(&self) -> bool {
+        self.fixed_seats
+    }
+
+    pub fn ranked(players: [i64; 4], hands: u8) -> Option<Self> {
+        Self::with_hands(players, true, hands)
+    }
+
+    pub fn is_legacy_encoding(&self) -> bool {
+        self.requested_hands == 0
     }
 
     pub fn total_hands(&self) -> u8 {
@@ -63,7 +89,11 @@ impl Competition {
     }
 
     fn order(&self) -> [usize; 4] {
-        let mut order = OPENING[usize::from(self.wind())];
+        let mut order = if self.fixed_seats {
+            OPENING[0]
+        } else {
+            OPENING[usize::from(self.wind())]
+        };
         order.rotate_left(usize::from((self.hand - 1) % 4));
         order
     }
@@ -78,7 +108,8 @@ impl Competition {
 
     /// 恢复时先核对盘号和原始阵容，再用盘号索引换座表。
     pub fn valid_progress(&self) -> bool {
-        (self.requested_hands == 0 || self.ranked && matches!(self.requested_hands, 4 | 8 | 16))
+        (self.requested_hands == 0 || matches!(self.requested_hands, 4 | 8 | 16))
+            && (!self.ranked || !self.fixed_seats)
             && (1..=self.total_hands()).contains(&self.hand)
             && self.id.len() == 32
             && self.id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -173,6 +204,58 @@ mod tests {
         let legacy = Competition::new(roster, true);
         assert_eq!(legacy.total_hands(), 16);
         assert_eq!(legacy.view().total_hands, 0);
+        assert!(legacy.is_legacy_encoding());
+    }
+
+    #[test]
+    fn non_ranked_series_formats_support_east_south_and_full_progression() {
+        let roster = [10, 20, 30, 40];
+        for n in [0, 1, 2, 3, 5, 12, 17, 255] {
+            assert!(Competition::with_hands(roster, false, n).is_none());
+        }
+        for (hands, expected_last_wind) in [(4, 0), (8, 1), (16, 3)] {
+            let mut c = Competition::with_hands(roster, false, hands).unwrap();
+            assert!(!c.ranked);
+            assert!(!c.is_legacy_encoding());
+            assert_eq!(c.total_hands(), hands);
+            for n in 1..=hands {
+                assert!(c.valid_progress());
+                c = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+                assert_eq!(c.wind(), (n - 1) / 4);
+                assert!(c.wind() <= expected_last_wind);
+                let v = c.view();
+                assert!(!v.ranked);
+                assert_eq!(v.total_hands, u32::from(hands));
+                assert!(c.settle([0; 4]));
+                assert_eq!(c.complete(), n == hands);
+                assert_eq!(c.view().standard_twelfths.is_empty(), n < hands);
+                assert_eq!(c.advance(), n < hands);
+            }
+            assert_eq!(c.view().standard_twelfths.iter().sum::<u32>(), 84);
+        }
+    }
+
+    #[test]
+    fn fixed_seat_rotation_keeps_neighbors_constant_and_rejects_ranked() {
+        let roster = [11, 12, 13, 14];
+        assert!(Competition::with_options(roster, true, 8, true).is_none());
+        let mut c = Competition::with_options(roster, false, 16, true).unwrap();
+        assert!(c.is_fixed_seats());
+        let mut dealers = Vec::new();
+        for n in 1..=16 {
+            c = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+            assert!(c.valid_progress());
+            let seats = c.seats();
+            dealers.push(seats[0]);
+            assert!(c.settle([0; 4]));
+            assert_eq!(c.advance(), n < 16);
+        }
+        assert_eq!(
+            dealers,
+            [
+                11, 12, 13, 14, 11, 12, 13, 14, 11, 12, 13, 14, 11, 12, 13, 14
+            ]
+        );
     }
 
     #[test]

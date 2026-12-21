@@ -99,8 +99,17 @@ mod practice_tests {
     }
 }
 
-/// 简单档沿用测试桌策略；普通档按牌型取舍；困难档优先保证八番并比较有效进张。
+/// 简单档沿用测试桌策略；普通档按牌型取舍；困难档优先保证起和番并比较有效进张。
+#[cfg(test)]
 pub(super) fn choose(view: &S2cGameSnapshot, level: u32) -> Result<Option<C2sAction>, RuleError> {
+    choose_with_min_fan(view, level, super::settings::DEFAULT_MIN_FAN)
+}
+
+pub(super) fn choose_with_min_fan(
+    view: &S2cGameSnapshot,
+    level: u32,
+    min_fan: u32,
+) -> Result<Option<C2sAction>, RuleError> {
     if !view.awaiting_action {
         return Ok(None);
     }
@@ -109,15 +118,15 @@ pub(super) fn choose(view: &S2cGameSnapshot, level: u32) -> Result<Option<C2sAct
     }
     match level {
         0 | 1 => Ok(practice_action(view)),
-        2 => decide(view),
+        2 => decide(view, min_fan),
         3 => {
             if let Some(hu) = view.legal_actions.iter().find(|a| a.r#type == ActHu as i32) {
                 return Ok(Some(*hu));
             }
-            let hints = super::waits::hints(view)?;
+            let hints = super::waits::hints_with_min_fan(view, min_fan)?;
             let mut best = None;
             for action in &view.legal_actions {
-                // 已有达标听口时保留门清，避免一次无关的吃碰破坏八番。
+                // 已有达标听口时保留门清，避免一次无关的吃碰破坏起和番。
                 let discard = match action.r#type() {
                     ActPass => 0,
                     ActDiscard => action.tile,
@@ -135,13 +144,13 @@ pub(super) fn choose(view: &S2cGameSnapshot, level: u32) -> Result<Option<C2sAct
             if let Some((_, action)) = best {
                 return Ok(Some(action));
             }
-            decide(view)
+            decide(view, min_fan)
         }
         _ => Err(RuleError::InvalidHand),
     }
 }
 
-fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleError> {
+fn decide(view: &S2cGameSnapshot, min_fan: u32) -> Result<Option<C2sAction>, RuleError> {
     let find = |kind: ActionType| {
         view.legal_actions
             .iter()
@@ -177,7 +186,9 @@ fn decide(view: &S2cGameSnapshot) -> Result<Option<C2sAction>, RuleError> {
             last_wall_tile: false,
             kong: view.kong_draw || view.phase == 3,
         };
-        if ctx.score(win)?.can_win() && (self_draw || ctx.waits()?.contains(&win)) {
+        if ctx.score(win)?.can_win_with_min_fan(min_fan)
+            && (self_draw || ctx.waits()?.contains(&win))
+        {
             return Ok(Some(hu));
         }
     }
@@ -345,5 +356,38 @@ mod tests {
         assert!(junk(h[2], &h, 0, 0x41) > junk(h[3], &h, 0, 0x41));
         assert!(junk(h[3], &h, 0, 0x41) > junk(h[0], &h, 0, 0x41));
         assert!(junk(h[2], &h, 0, 0x42) < junk(h[2], &h, 0, 0x41));
+    }
+
+    #[test]
+    fn bot_respects_custom_min_fan_and_no_flower_wall() {
+        use crate::room::state_machine::{Game, GameRules};
+        use rand::{SeedableRng, rngs::StdRng};
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let wall = Game::shuffled_wall_with_flowers(&mut StdRng::seed_from_u64(55), false);
+        let (mut game, _) = Game::deal_with_rules(
+            wall,
+            now,
+            Duration::from_secs(20),
+            Duration::ZERO,
+            1,
+            GameRules {
+                min_fan: 1,
+                has_flowers: false,
+                is_false_hu_allowed: false,
+            },
+        )
+        .unwrap();
+        for _ in 0..600 {
+            if game.settlement.is_some() {
+                break;
+            }
+            let seat = (0..4).find(|&s| game.awaiting(s)).unwrap();
+            let view = game.snapshot(seat, now).unwrap();
+            let decision = choose_with_min_fan(&view, 3, 1).unwrap().unwrap();
+            game.apply(seat, decision, now).unwrap();
+        }
+        assert!(game.settlement.is_some());
     }
 }

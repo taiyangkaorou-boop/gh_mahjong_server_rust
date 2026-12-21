@@ -232,7 +232,7 @@ async fn dispatch(s: &Server, p: &Peer, e: &Envelope, limit: &mut ChatLimit) -> 
             let req = body::<C2sRoomJoin>(e)?;
             return s
                 .lobby
-                .join(p, req.room_id.trim(), req.accept_sixteen)
+                .join_with_password(p, req.room_id.trim(), req.accept_sixteen, req.password)
                 .await;
         }
         Cmd::C2sMatchJoin => {

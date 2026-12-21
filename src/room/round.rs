@@ -1,7 +1,10 @@
 //! 以初始牌墙和每次已接受的动作重建房间，暂停期间不推进比赛时钟。
 use super::{
     competition::Competition,
-    state_machine::{Game, GameError, SeatFrame},
+    settings::{LEGACY_MIN_TURN_SECS, MAX_EXTRA_SECS, MAX_TURN_SECS, PersistedRules},
+    state_machine::{
+        Game, GameError, GameRules, SeatFrame, WALL_TILES_NO_FLOWERS, WALL_TILES_WITH_FLOWERS,
+    },
 };
 use crate::{proto::*, storage::ReplayFrame, tile::Tile};
 use prost::Message;
@@ -35,8 +38,17 @@ pub(crate) struct Header {
     /// 投票未产生牌局动作时，单独记录已确认的本盘时长。下一条动作会接替此进度。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vote_elapsed: Option<Duration>,
+    /// 扩展好友房规则快照（标准默认配置省略此字段以兼容旧存档）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<PersistedRules>,
 }
 impl Header {
+    pub fn game_rules(&self) -> GameRules {
+        self.rules
+            .as_ref()
+            .map_or_else(GameRules::default, PersistedRules::game_rules)
+    }
+
     pub fn validate(&self) -> Result<(), GameError> {
         if self.version != 1
             || self.owner <= 0
@@ -44,8 +56,8 @@ impl Header {
             || !self.room.bytes().all(|b| b.is_ascii_digit())
             || self.id.len() != 32
             || !self.id.bytes().all(|b| b.is_ascii_hexdigit())
-            || !(3..=120).contains(&self.free_secs)
-            || !(1..=300).contains(&self.reserve_secs)
+            || !(LEGACY_MIN_TURN_SECS..=u64::from(MAX_TURN_SECS)).contains(&self.free_secs)
+            || self.reserve_secs > u64::from(MAX_EXTRA_SECS)
             || self.bot_level > 3
             || self
                 .seats
@@ -83,7 +95,23 @@ impl Header {
         } else if !self.result.is_empty() {
             return Err(GameError::BadAction);
         }
-        if self.result.is_empty() && self.wall.len() != 144
+        if let Some(r) = &self.rules {
+            r.validate()?;
+            if self.competition.as_ref().is_some_and(|c| c.ranked)
+                && (r.min_fan != super::settings::DEFAULT_MIN_FAN
+                    || !r.has_flowers
+                    || !r.is_false_hu_allowed
+                    || r.seat_rotation == SeatRotationPolicy::Fixed as i32)
+            {
+                return Err(GameError::BadAction);
+            }
+        }
+        let expected_wall = if self.game_rules().has_flowers {
+            WALL_TILES_WITH_FLOWERS
+        } else {
+            WALL_TILES_NO_FLOWERS
+        };
+        if self.result.is_empty() && self.wall.len() != expected_wall
             || !self.result.is_empty() && (!self.wall.is_empty() || self.vote_elapsed.is_some())
             || self.vote_elapsed.is_some_and(|t| t > MAX_HAND_ELAPSED)
         {
@@ -145,12 +173,13 @@ impl Round {
             .iter()
             .map(|&b| Tile::try_from(u32::from(b)).map_err(|_| GameError::BadAction))
             .collect::<Result<Vec<_>, _>>()?;
-        let (game, mut frames) = Game::deal_round(
+        let (game, mut frames) = Game::deal_with_rules(
             wall,
             now,
             Duration::from_secs(h.free_secs),
             Duration::from_secs(h.reserve_secs),
             h.competition.as_ref().map_or(1, |c| c.hand),
+            h.game_rules(),
         )?;
         if let Some(c) = &h.competition {
             for f in frames
@@ -309,6 +338,7 @@ mod tests {
             result: vec![],
             ballot: vec![],
             vote_elapsed: None,
+            rules: None,
         }
     }
     #[test]
@@ -477,5 +507,82 @@ mod tests {
         h = header();
         h.version = 2;
         assert!(h.validate().is_err());
+    }
+
+    #[test]
+    fn validates_zero_reserve_long_clocks_and_friend_series_headers() {
+        let now = Instant::now();
+        for (free_secs, reserve_secs) in [(20, 0), (5, 60), (200, 200), (3_600, 86_400)] {
+            let mut h = header();
+            h.free_secs = free_secs;
+            h.reserve_secs = reserve_secs;
+            h.validate().unwrap();
+            let (round, _) = Round::open(&h, now).unwrap();
+            let snap = round.game.snapshot(0, now).unwrap();
+            assert_eq!(snap.turn_ms, (free_secs * 1000) as u32);
+            assert_eq!(snap.extra_left_ms, [(reserve_secs * 1000) as u32; 4]);
+            let restored = Round::restore(&h, &[], now).unwrap();
+            let restored_snap = restored.game.snapshot(0, now).unwrap();
+            assert_eq!(restored_snap.turn_ms, snap.turn_ms);
+            assert_eq!(restored_snap.extra_left_ms, snap.extra_left_ms);
+        }
+        for hands in [4u8, 8, 16] {
+            let mut h = header();
+            h.mode = MatchMode::Friend.into();
+            h.competition = Some(Competition::with_hands([1, 2, 3, 4], false, hands).unwrap());
+            h.validate().unwrap();
+            let (round, _) = Round::open(&h, now).unwrap();
+            assert_eq!(round.game.turn(), 1);
+            let _ = Round::restore(&h, &[], now).unwrap();
+        }
+        for (free_secs, reserve_secs) in [(2, 60), (3_601, 60), (20, 86_401)] {
+            let mut h = header();
+            h.free_secs = free_secs;
+            h.reserve_secs = reserve_secs;
+            assert!(h.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn validates_no_flower_and_custom_rule_headers() {
+        let now = Instant::now();
+        let mut h = header();
+        h.mode = MatchMode::Friend.into();
+        h.competition = Some(Competition::with_hands([1, 2, 3, 4], false, 4).unwrap());
+        h.wall = Game::shuffled_wall_with_flowers(&mut StdRng::seed_from_u64(77), false)
+            .into_iter()
+            .map(Tile::wire)
+            .collect();
+        h.rules = Some(PersistedRules {
+            min_fan: 4,
+            is_hints_enabled: false,
+            watch_policy: WatchPolicy::DelayedOnly.into(),
+            seat_order: SeatOrderPolicy::Random.into(),
+            seat_rotation: SeatRotationPolicy::Wmo.into(),
+            chat_policy: ChatPolicy::MuteInPlay.into(),
+            has_flowers: false,
+            is_false_hu_allowed: false,
+            is_bots_allowed: false,
+            is_friends_only: true,
+            password_hash: None,
+        });
+        h.validate().unwrap();
+        let (round, _) = Round::open(&h, now).unwrap();
+        assert_eq!(round.game.snapshot(0, now).unwrap().wall_left, 83);
+        let _ = Round::restore(&h, &[], now).unwrap();
+
+        // Mismatched wall length (144 when has_flowers=false) must be rejected.
+        let mut bad_wall = h.clone();
+        bad_wall.wall = Game::shuffled_wall(&mut StdRng::seed_from_u64(78))
+            .into_iter()
+            .map(Tile::wire)
+            .collect();
+        assert!(bad_wall.validate().is_err());
+
+        // Ranked competition with non-standard rules must be rejected.
+        let mut bad_ranked = h;
+        bad_ranked.mode = MatchMode::Ranked.into();
+        bad_ranked.competition = Some(Competition::ranked([1, 2, 3, 4], 4).unwrap());
+        assert!(bad_ranked.validate().is_err());
     }
 }

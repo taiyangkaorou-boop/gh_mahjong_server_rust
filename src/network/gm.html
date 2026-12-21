@@ -203,7 +203,7 @@
         const mode=modes[r.mode]??(r.ranked?"计分赛":"好友");
         const status=r.recovery_ms?"等待重连 "+Math.ceil(r.recovery_ms/1000)+" 秒":
           r.next_hand_ms?"盘间 "+Math.ceil(r.next_hand_ms/1000)+" 秒":phases[r.phase]??"进行中";
-        const canFill=!r.recovery_ms&&!r.next_hand_ms&&!r.phase&&!r.sixteen&&r.seats.some(p=>!p.uid);
+        const canFill=!r.recovery_ms&&!r.next_hand_ms&&!r.phase&&total<=1&&r.allow_bots!==false&&r.seats.some(p=>!p.uid);
         return [r.room_id,mode+(total>1?" · "+(r.hand||0)+"/"+total:""),status+(r.dissolving?" · 解散投票":""),
           r.seats.map(s=>s.bot?s.name:s.uid?s.name+" ("+s.uid+")"+(s.online?"":" 离线"):"空").join(" · "),
           (r.spectators??0)+" 人"+(r.delayed_spectators?" · 延迟 "+r.delayed_spectators:""),levels[r.bot_level]??"—",
